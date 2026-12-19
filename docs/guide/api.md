@@ -31,7 +31,7 @@ Throws on invalid input or options; see [Validation](#validation).
 **Example**
 
 ```ts
-import { fit } from 'umap-gpu';
+import { fit } from '@radames/umap-gpu';
 
 const embedding = await fit(vectors, { nNeighbors: 15, minDist: 0.1 }, (epoch, total) => {
   console.log(`Epoch ${epoch}/${total}`);
@@ -180,7 +180,7 @@ async fit_transform(
 **Example**
 
 ```ts
-import { UMAP } from 'umap-gpu';
+import { UMAP } from '@radames/umap-gpu';
 
 const umap = new UMAP({ nNeighbors: 15, nComponents: 2 });
 
@@ -368,7 +368,7 @@ function isWebGPUAvailable(): boolean
 **Example**
 
 ```ts
-import { isWebGPUAvailable } from 'umap-gpu';
+import { isWebGPUAvailable } from '@radames/umap-gpu';
 
 if (isWebGPUAvailable()) {
   // navigator.gpu exists — GPU path will be attempted
@@ -389,7 +389,7 @@ function checkWebGPUAvailable(): Promise<boolean>
 **Example**
 
 ```ts
-import { checkWebGPUAvailable } from 'umap-gpu';
+import { checkWebGPUAvailable } from '@radames/umap-gpu';
 
 if (await checkWebGPUAvailable()) {
   console.log('WebGPU confirmed — GPU path active');

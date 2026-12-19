@@ -24,7 +24,7 @@ export default defineConfig({
       },
     ],
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/Achuttarsing/umap-gpu' },
+      { icon: 'github', link: 'https://github.com/radames/umap-gpu' },
     ],
   },
 });

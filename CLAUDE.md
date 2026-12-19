@@ -17,14 +17,14 @@ npx vitest run src/__tests__/umap-output.test.ts
 # Release to npm: publishing is CI-only (GitHub Release → Actions OIDC trusted
 # publishing). Do NOT run `npm publish` locally — auth is CI-only and it bypasses
 # the pipeline. Cut a release (the tag drives the version):
-gh release create vX.Y.Z --target main --title vX.Y.Z --notes "..."
+gh release create vX.Y.Z --repo radames/umap-gpu --target main --title vX.Y.Z --notes "..."
 # See the publish-package-on-npm skill for the full procedure and gotchas
 # (notably: do NOT bump package.json to the tag, or `npm version` fails).
 ```
 
 ## Architecture
 
-`umap-gpu` is a TypeScript library implementing UMAP dimensionality reduction. The pipeline has these stages:
+`@radames/umap-gpu` (a fork of `Achuttarsing/umap-gpu`; `origin` is the fork, never push or open PRs upstream) is a TypeScript library implementing UMAP dimensionality reduction. The pipeline has these stages:
 
 1. **k-NN** (`src/hnsw-knn.ts`) — uses `hnswlib-wasm` to build an approximate nearest-neighbor graph in O(n log n). Each row starts with the point itself at distance 0 (`nNeighbors` counts self, as in umap-learn). The `UMAP` class retains the HNSW index after `fit()` so that `transform()` can project new points without rebuilding.
 

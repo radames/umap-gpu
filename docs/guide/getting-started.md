@@ -5,15 +5,15 @@
 ::: code-group
 
 ```bash [bun]
-bun add umap-gpu
+bun add @radames/umap-gpu
 ```
 
 ```bash [npm]
-npm install umap-gpu
+npm install @radames/umap-gpu
 ```
 
 ```bash [pnpm]
-pnpm add umap-gpu
+pnpm add @radames/umap-gpu
 ```
 
 :::
@@ -23,7 +23,7 @@ pnpm add umap-gpu
 The simplest way to use umap-gpu is the `fit` functional API. Pass an array of high-dimensional vectors and get back a flat `Float32Array` containing the 2D coordinates.
 
 ```ts
-import { fit } from 'umap-gpu';
+import { fit } from '@radames/umap-gpu';
 
 const vectors = [
   [0.1, 0.4, 0.9, /* ... */],
@@ -43,7 +43,7 @@ The optimization runs on WebGPU when it is available and the dataset has at leas
 Use the `UMAP` class when you need to embed a training set and later project new, unseen points into the same space — without retraining.
 
 ```ts
-import { UMAP } from 'umap-gpu';
+import { UMAP } from '@radames/umap-gpu';
 
 const umap = new UMAP({ nNeighbors: 15, minDist: 0.1 });
 
@@ -68,7 +68,7 @@ advances the layout a few epochs at a time; `getEmbedding()` reads the
 current positions:
 
 ```ts
-import { UMAP } from 'umap-gpu';
+import { UMAP } from '@radames/umap-gpu';
 
 const umap = new UMAP({ nNeighbors: 15, maxNeighbors: 50, seed: 42 });
 await umap.initializeFit(vectors);
@@ -122,7 +122,7 @@ Inputs are validated up front: empty input, rows of different lengths and
 ## Check GPU Availability
 
 ```ts
-import { isWebGPUAvailable } from 'umap-gpu';
+import { isWebGPUAvailable } from '@radames/umap-gpu';
 
 if (isWebGPUAvailable()) {
   console.log('Running on GPU');

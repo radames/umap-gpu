@@ -100,8 +100,10 @@ The `backend` option (`'auto'`, `'gpu'`, `'cpu'`) chooses where the
 optimization runs; `'auto'` uses the GPU from 512 points. See
 [`backend`](/guide/configuration#backend).
 
-A complete demo with sliders lives in `examples/realtime/` in the repository:
-run `npm run dev` there and open the printed URL.
+A complete demo with sliders is running at
+[radames.github.io/umap-gpu/demo/](https://radames.github.io/umap-gpu/demo/).
+Its source lives in `examples/realtime/` in the repository: run `npm run dev`
+and open the printed URL.
 
 ## Typed-Array Input
 

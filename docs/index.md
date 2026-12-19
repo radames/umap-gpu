@@ -12,6 +12,10 @@ hero:
     - theme: alt
       text: API Reference
       link: /guide/api
+    - theme: alt
+      text: Live Demo
+      link: /demo/
+      target: _self
 
 features:
   - title: WebGPU Acceleration

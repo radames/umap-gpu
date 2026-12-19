@@ -55,7 +55,22 @@ console.log(umap.embedding); // Float32Array [nTrain × 2]
 // Project new points (training embedding stays fixed)
 const projected = await umap.transform(newVectors);
 // Float32Array [nNew × 2]
+
+// Free the HNSW index (WASM memory) when you no longer need transform()
+umap.dispose();
 ```
+
+## Input formats
+
+`fit()`, `transform()` and `fit_transform()` accept any of:
+
+```ts
+await fit(vectors);                  // number[][]
+await fit(vectors.map(v => new Float32Array(v)));  // Float32Array[]
+await fit({ data: flat, dim: 128 }); // one flat row-major Float32Array, no per-row copies
+```
+
+Input is validated before any work starts: empty input, rows of different lengths, `NaN`/`Infinity` values, and a `transform()` dimensionality that differs from the training data all throw a descriptive error. With fewer than `nNeighbors + 1` points, the neighbor count is clamped to `n - 1`; `fit()` needs at least 2 points.
 
 ## Options
 
@@ -67,6 +82,7 @@ const umap = new UMAP({
   minDist:     0.1,    // min distance in embedding  (default: 0.1)
   spread:      1.0,    // scale of the embedding     (default: 1.0)
   seed:        42,     // RNG seed for reproducibility (default: none → Math.random)
+  debug:       false,  // console.time() per pipeline stage (default: false)
   hnsw: {
     M:               16,  // graph connectivity        (default: 16)
     efConstruction: 200,  // build-time search width  (default: 200)

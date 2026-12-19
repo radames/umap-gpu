@@ -54,7 +54,26 @@ console.log(umap.embedding); // Float32Array [nTrain × 2]
 // Project new points (training embedding stays fixed)
 const projected = await umap.transform(newVectors);
 // Float32Array [nNew × 2]
+
+// Free the WASM k-NN index when you no longer need transform()
+umap.dispose();
 ```
+
+## Typed-Array Input
+
+Besides `number[][]`, every method accepts `Float32Array[]` or a single flat
+row-major `Float32Array` with its dimensionality. The flat form avoids
+allocating one array per point:
+
+```ts
+// n points × 128 dimensions, row-major
+const data = new Float32Array(n * 128);
+const embedding = await fit({ data, dim: 128 });
+```
+
+Inputs are validated up front: empty input, rows of different lengths and
+`NaN` / `Infinity` values throw a descriptive error. See
+[Validation](/guide/api#validation).
 
 ## Check GPU Availability
 

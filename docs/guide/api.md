@@ -8,7 +8,7 @@ Fit UMAP to the given high-dimensional vectors and return a low-dimensional embe
 
 ```ts
 function fit(
-  vectors: number[][],
+  vectors: UMAPInput,
   opts?: UMAPOptions,
   onProgress?: ProgressCallback
 ): Promise<Float32Array>
@@ -18,13 +18,15 @@ function fit(
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `vectors` | `number[][]` | Array of high-dimensional input points. All vectors must have the same dimensionality. |
+| `vectors` | `UMAPInput` | High-dimensional input points: `number[][]`, `Float32Array[]`, or a flat `{ data, dim }`. See [`UMAPInput`](#umapinput). |
 | `opts` | `UMAPOptions` | Optional configuration. See [Configuration](/guide/configuration). |
 | `onProgress` | `ProgressCallback` | Optional callback invoked after each optimisation epoch. Receives `(epoch, nEpochs)`. |
 
 **Returns**
 
-A `Float32Array` of length `vectors.length × nComponents`. Point `i` occupies indices `[i*nComponents, (i+1)*nComponents)`.
+A `Float32Array` of length `n × nComponents`, where `n` is the number of input points. Point `i` occupies indices `[i*nComponents, (i+1)*nComponents)`.
+
+Throws on invalid input or options; see [Validation](#validation).
 
 **Example**
 
@@ -56,6 +58,8 @@ Stateful UMAP model supporting separate `fit` / `transform` / `fit_transform` ca
 new UMAP(opts?: UMAPOptions)
 ```
 
+Throws if an option is out of range; see [Validation](#validation).
+
 ### Properties
 
 #### `embedding`
@@ -73,29 +77,29 @@ The low-dimensional embedding produced by the last `fit()` call. `null` before `
 Train UMAP on `vectors`. Stores the resulting embedding in `this.embedding` and retains the HNSW index for subsequent `transform()` calls.
 
 ```ts
-async fit(vectors: number[][], onProgress?: ProgressCallback): Promise<this>
+async fit(vectors: UMAPInput, onProgress?: ProgressCallback): Promise<this>
 ```
 
-Returns `this` for chaining.
+Returns `this` for chaining. Calling `fit()` again replaces the model and frees the previous HNSW index.
 
 #### `transform(vectors, normalize?)`
 
 Project new (unseen) `vectors` into the embedding space learned by `fit()`. The training embedding is kept fixed; only the new-point positions are optimised.
 
 ```ts
-async transform(vectors: number[][], normalize?: boolean): Promise<Float32Array>
+async transform(vectors: UMAPInput, normalize?: boolean): Promise<Float32Array>
 ```
 
-Must be called after `fit()`. Throws if the model has not been fitted.
+Must be called after `fit()`. Throws if the model has not been fitted, has been disposed, or if the points have a different dimensionality than the training data.
 
 **Parameters**
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `vectors` | `number[][]` | Array of high-dimensional input points to project. |
+| `vectors` | `UMAPInput` | High-dimensional input points to project. |
 | `normalize` | `boolean` | When `true`, min-max normalises each dimension of the returned embedding to [0, 1]. The stored training embedding is never mutated. Default: `false`. |
 
-Returns a `Float32Array` of shape `[vectors.length × nComponents]`.
+Returns a `Float32Array` of shape `[nNew × nComponents]`.
 
 #### `fit_transform(vectors, onProgress?, normalize?)`
 
@@ -103,7 +107,7 @@ Convenience method equivalent to calling `fit(vectors)` and returning the traini
 
 ```ts
 async fit_transform(
-  vectors: number[][],
+  vectors: UMAPInput,
   onProgress?: ProgressCallback,
   normalize?: boolean
 ): Promise<Float32Array>
@@ -113,7 +117,7 @@ async fit_transform(
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `vectors` | `number[][]` | Array of high-dimensional input points. All vectors must have the same dimensionality. |
+| `vectors` | `UMAPInput` | High-dimensional input points. |
 | `onProgress` | `ProgressCallback` | Optional callback invoked after each optimisation epoch. Receives `(epoch, nEpochs)`. |
 | `normalize` | `boolean` | When `true`, min-max normalises each dimension of the returned embedding to [0, 1]. The stored training embedding is never mutated. Default: `false`. |
 
@@ -136,6 +140,26 @@ const newEmbedding = await umap.transform(testVectors);
 // Or do both in one call:
 const embedding = await umap.fit_transform(allVectors);
 ```
+
+#### `dispose()`
+
+Free the HNSW index kept for `transform()`. The index lives in WebAssembly
+memory, which the garbage collector does not reclaim, so call this when you
+are done with a model. `embedding` stays available; `transform()` throws until
+`fit()` is called again. Calling `dispose()` more than once is safe.
+
+```ts
+dispose(): void
+```
+
+### Validation
+
+Invalid input fails fast with a descriptive `Error`:
+
+- **Options** (checked by the constructor and by `fit()`): `nComponents` must be a positive integer, `nNeighbors` an integer `>= 2`, `nEpochs` a non-negative integer, `spread > 0`, and `0 <= minDist <= spread`.
+- **Input** (checked by `fit()` and `transform()`): empty input, rows of different lengths, zero-length rows, and `NaN` / `±Infinity` values are rejected. For `{ data, dim }`, `dim` must be a positive integer that divides `data.length`.
+- **Point count**: `fit()` needs at least 2 points. With fewer than `nNeighbors + 1` points, the neighbor count is clamped to `n - 1` (as in umap-learn) instead of failing; `transform()` uses the same clamped count.
+- **Dimensionality**: `transform()` rejects points whose dimensionality differs from the training data.
 
 ---
 
@@ -189,6 +213,29 @@ if (await checkWebGPUAvailable()) {
 
 ## Types
 
+### `UMAPInput`
+
+```ts
+type UMAPInput =
+  | number[][]
+  | Float32Array[]
+  | { data: Float32Array; dim: number };
+```
+
+Accepted by `fit()`, `transform()` and `fit_transform()`. The flat form holds
+`data.length / dim` points in row-major order and is split into row views
+without copying, which avoids allocating one array per point for large inputs.
+
+```ts
+// 3 points in 4 dimensions
+const data = new Float32Array([
+  0.1, 0.2, 0.3, 0.4,
+  0.5, 0.6, 0.7, 0.8,
+  0.9, 1.0, 1.1, 1.2,
+]);
+const embedding = await fit({ data, dim: 4 });
+```
+
 ### `UMAPOptions`
 
 ```ts
@@ -203,6 +250,10 @@ interface UMAPOptions {
   minDist?: number;
   /** Spread of the embedding (default: 1.0) */
   spread?: number;
+  /** Random seed for reproducible results (default: none → Math.random) */
+  seed?: number;
+  /** Enable timing instrumentation via console.time/timeEnd (default: false) */
+  debug?: boolean;
   /** HNSW index parameters */
   hnsw?: {
     M?: number;

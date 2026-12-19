@@ -1,11 +1,13 @@
-import { computeKNNWithIndex } from './hnsw-knn';
-import type { HNSWSearchableIndex } from './hnsw-knn';
-import { computeFuzzySimplicialSet, computeTransformFuzzyWeights } from './fuzzy-set';
-import { GPUSgd } from './gpu/sgd';
-import { cpuSgd, cpuSgdTransform } from './fallback/cpu-sgd';
-import { isWebGPUAvailable } from './gpu/device';
-import { makeRng } from './rng';
-import { spectralInit } from './spectral-init';
+import { computeKNNWithIndex } from './hnsw-knn.js';
+import type { HNSWSearchableIndex, KNNResult } from './hnsw-knn.js';
+import { computeFuzzySimplicialSet, computeTransformFuzzyWeights } from './fuzzy-set.js';
+import { GPUSgd } from './gpu/sgd.js';
+import { cpuSgd, cpuSgdTransform } from './fallback/cpu-sgd.js';
+import { isWebGPUAvailable } from './gpu/device.js';
+import { makeRng } from './rng.js';
+import { spectralInit } from './spectral-init.js';
+import { normalizeInput } from './input.js';
+import type { UMAPInput } from './input.js';
 
 export interface UMAPOptions {
   /** Embedding dimensionality (default: 2) */
@@ -44,7 +46,7 @@ export type ProgressCallback = (epoch: number, nEpochs: number) => void;
  * 3. SGD optimization (WebGPU accelerated, with CPU fallback)
  */
 export async function fit(
-  vectors: number[][],
+  vectors: UMAPInput,
   opts: UMAPOptions = {},
   onProgress?: ProgressCallback
 ): Promise<Float32Array> {
@@ -198,6 +200,13 @@ export class UMAP {
 
   private _hnswIndex: HNSWSearchableIndex | null = null;
   private _nTrain = 0;
+  /** Dimensionality of the training data, checked against transform() input. */
+  private _dim = 0;
+  /**
+   * Neighbor count actually used by fit() (nNeighbors clamped to n - 1).
+   * transform() uses the same count, as umap-learn does.
+   */
+  private _k = 0;
 
   constructor(opts: UMAPOptions = {}) {
     this._nComponents = opts.nComponents ?? 2;
@@ -205,6 +214,24 @@ export class UMAP {
     this._minDist = opts.minDist ?? 0.1;
     this._spread = opts.spread ?? 1.0;
     this._nEpochs = opts.nEpochs;
+    // Same constraints as umap-learn's parameter checks.
+    if (!Number.isInteger(this._nComponents) || this._nComponents < 1) {
+      throw new Error(`UMAP: nComponents must be a positive integer, got ${this._nComponents}`);
+    }
+    if (!Number.isInteger(this._nNeighbors) || this._nNeighbors < 2) {
+      throw new Error(`UMAP: nNeighbors must be an integer >= 2, got ${this._nNeighbors}`);
+    }
+    if (this._nEpochs !== undefined && (!Number.isInteger(this._nEpochs) || this._nEpochs < 0)) {
+      throw new Error(`UMAP: nEpochs must be a non-negative integer, got ${this._nEpochs}`);
+    }
+    if (!(this._spread > 0) || !Number.isFinite(this._spread)) {
+      throw new Error(`UMAP: spread must be a positive number, got ${this._spread}`);
+    }
+    if (!(this._minDist >= 0) || this._minDist > this._spread) {
+      throw new Error(
+        `UMAP: minDist must be in [0, spread] (spread = ${this._spread}), got ${this._minDist}`
+      );
+    }
     this._hnswOpts = opts.hnsw ?? {};
     this._debug = opts.debug ?? false;
     this._rng = makeRng(opts.seed);
@@ -219,23 +246,53 @@ export class UMAP {
    * index so that transform() can project new points later.
    * Returns `this` for chaining.
    */
-  async fit(vectors: number[][], onProgress?: ProgressCallback): Promise<this> {
-    const n = vectors.length;
+  async fit(vectors: UMAPInput, onProgress?: ProgressCallback): Promise<this> {
+    const { rows: data, n, dim } = normalizeInput(vectors, 'UMAP.fit()');
+    if (n < 2) {
+      throw new Error('UMAP.fit(): at least 2 points are required');
+    }
+    // A point has at most n - 1 other points to be neighbors with.
+    const k = Math.min(this._nNeighbors, n - 1);
     const nEpochs = this._nEpochs ?? (n > 10_000 ? 200 : 500);
     const { M = 16, efConstruction = 200, efSearch = 50 } = this._hnswOpts;
 
     // 1. Build HNSW index and compute k-NN (index is kept for transform)
     if (this._debug) console.time('knn');
-    const { knn, index } = await computeKNNWithIndex(vectors, this._nNeighbors, {
+    const { knn, index } = await computeKNNWithIndex(data, k, {
       M, efConstruction, efSearch,
     });
-    this._hnswIndex = index;
-    this._nTrain = n;
     if (this._debug) console.timeEnd('knn');
 
+    let result: Float32Array;
+    try {
+      result = await this._layout(knn, n, k, nEpochs, onProgress);
+    } catch (err) {
+      index.dispose?.();
+      throw err;
+    }
+
+    // Commit the new model only once everything succeeded, so a failed refit
+    // leaves the previous one usable.
+    this._hnswIndex?.dispose?.();
+    this._hnswIndex = index;
+    this._nTrain = n;
+    this._dim = dim;
+    this._k = k;
+    this.embedding = result;
+    return this;
+  }
+
+  /** Graph construction, initialization and SGD for fit(). */
+  private async _layout(
+    knn: KNNResult,
+    n: number,
+    k: number,
+    nEpochs: number,
+    onProgress?: ProgressCallback
+  ): Promise<Float32Array> {
     // 2. Fuzzy simplicial set
     if (this._debug) console.time('fuzzy-set');
-    const graph = computeFuzzySimplicialSet(knn.indices, knn.distances, this._nNeighbors);
+    const graph = computeFuzzySimplicialSet(knn.indices, knn.distances, k);
     if (this._debug) console.timeEnd('fuzzy-set');
 
     // 3. Epoch sampling schedule
@@ -248,11 +305,12 @@ export class UMAP {
 
     // 5. SGD (GPU with CPU fallback)
     if (this._debug) console.time('sgd');
+    let result: Float32Array | null = null;
     if (isWebGPUAvailable()) {
       try {
         const gpu = new GPUSgd();
         await gpu.init();
-        this.embedding = await gpu.optimize(
+        result = await gpu.optimize(
           embedding,
           new Uint32Array(graph.rows),
           new Uint32Array(graph.cols),
@@ -266,18 +324,16 @@ export class UMAP {
         );
       } catch (err) {
         console.warn('WebGPU SGD failed, falling back to CPU:', err);
-        this.embedding = cpuSgd(embedding, graph, epochsPerSample, n, this._nComponents, nEpochs, {
-          a: this._a, b: this._b,
-        }, onProgress, this._rng);
       }
-    } else {
-      this.embedding = cpuSgd(embedding, graph, epochsPerSample, n, this._nComponents, nEpochs, {
+    }
+    if (!result) {
+      result = cpuSgd(embedding, graph, epochsPerSample, n, this._nComponents, nEpochs, {
         a: this._a, b: this._b,
       }, onProgress, this._rng);
     }
     if (this._debug) console.timeEnd('sgd');
 
-    return this;
+    return result;
   }
 
   /**
@@ -291,21 +347,25 @@ export class UMAP {
    *   returned embedding to [0, 1].  The stored training embedding is never
    *   mutated.  Defaults to `false`.
    */
-  async transform(vectors: number[][], normalize = false): Promise<Float32Array> {
-    if (!this._hnswIndex || !this.embedding) {
+  async transform(vectors: UMAPInput, normalize = false): Promise<Float32Array> {
+    if (!this.embedding) {
       throw new Error('UMAP.transform() must be called after fit()');
     }
+    if (!this._hnswIndex) {
+      throw new Error('UMAP.transform(): the model was disposed; call fit() again first');
+    }
 
-    const nNew = vectors.length;
+    const { rows: data, n: nNew } = normalizeInput(vectors, 'UMAP.transform()', this._dim);
+    const k = this._k;
     const nEpochs = this._nEpochs ?? (this._nTrain > 10_000 ? 200 : 500);
     // Fewer epochs needed when only refining new-point positions
     const transformEpochs = Math.max(100, Math.floor(nEpochs / 4));
 
     // 1. Find neighbors of new points inside the training set
-    const knn = this._hnswIndex.searchKnn(vectors, this._nNeighbors);
+    const knn = this._hnswIndex.searchKnn(data, k);
 
     // 2. Build bipartite fuzzy-weight graph (new → training, no symmetrization)
-    const graph = computeTransformFuzzyWeights(knn.indices, knn.distances, this._nNeighbors);
+    const graph = computeTransformFuzzyWeights(knn.indices, knn.distances, k);
 
     // 3. Initialize new embeddings as the weighted average of training neighbors
     const rows = new Uint32Array(graph.rows);
@@ -366,14 +426,24 @@ export class UMAP {
    *   Defaults to `false`.
    */
   async fit_transform(
-    vectors: number[][],
+    vectors: UMAPInput,
     onProgress?: ProgressCallback,
     normalize = false
   ): Promise<Float32Array> {
     await this.fit(vectors, onProgress);
     return normalize
-      ? normalizeEmbedding(this.embedding!, vectors.length, this._nComponents)
+      ? normalizeEmbedding(this.embedding!, this._nTrain, this._nComponents)
       : this.embedding!;
+  }
+
+  /**
+   * Release the HNSW index held for transform(). The index lives in WASM
+   * memory, which the garbage collector does not reclaim. `embedding` is kept;
+   * transform() throws until fit() is called again.
+   */
+  dispose(): void {
+    this._hnswIndex?.dispose?.();
+    this._hnswIndex = null;
   }
 }
 

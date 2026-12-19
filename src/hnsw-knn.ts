@@ -1,4 +1,5 @@
 import { loadHnswlib } from 'hnswlib-wasm';
+import type { VectorRows } from './input.js';
 
 export interface KNNResult {
   indices: number[][];
@@ -16,16 +17,20 @@ export interface HNSWOptions {
  * training data for new (unseen) points — used by UMAP.transform().
  */
 export interface HNSWSearchableIndex {
-  searchKnn(queryVectors: number[][], nNeighbors: number): KNNResult;
+  searchKnn(queryVectors: VectorRows, nNeighbors: number): KNNResult;
+  /**
+   * Release the underlying WASM index. Safe to call more than once;
+   * `searchKnn()` throws afterwards.
+   */
+  dispose(): void;
 }
 
 /**
  * Compute k-nearest neighbors using HNSW (Hierarchical Navigable Small World)
- * via hnswlib-wasm, replacing the O(n^2) brute-force search in umap-js with
- * an O(n log n) approximate nearest neighbor search.
+ * via hnswlib-wasm: an O(n log n) approximate nearest neighbor search.
  */
 export async function computeKNN(
-  vectors: number[][],
+  vectors: VectorRows,
   nNeighbors: number,
   opts: HNSWOptions = {}
 ): Promise<KNNResult> {
@@ -38,7 +43,7 @@ export async function computeKNN(
  * later to project new points (used by UMAP.transform()).
  */
 export async function computeKNNWithIndex(
-  vectors: number[][],
+  vectors: VectorRows,
   nNeighbors: number,
   opts: HNSWOptions = {}
 ): Promise<{ knn: KNNResult; index: HNSWSearchableIndex }> {
@@ -69,8 +74,10 @@ export async function computeKNNWithIndex(
     knnDistances.push(filtered.map(({ dist }: { dist: number }) => Math.sqrt(dist)));
   }
 
+  let disposed = false;
   const searchableIndex: HNSWSearchableIndex = {
-    searchKnn(queryVectors: number[][], k: number): KNNResult {
+    searchKnn(queryVectors: VectorRows, k: number): KNNResult {
+      if (disposed) throw new Error('HNSW index has been disposed');
       const indices: number[][] = [];
       const distances: number[][] = [];
 
@@ -87,6 +94,13 @@ export async function computeKNNWithIndex(
       }
 
       return { indices, distances };
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      // Embind objects own WASM heap memory that the JS GC never reclaims.
+      // Deleting twice throws in embind, hence the flag above.
+      (hnswIndex as unknown as { delete?: () => void }).delete?.();
     },
   };
 

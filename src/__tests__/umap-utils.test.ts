@@ -1,8 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
-
-// hnsw-knn depends on hnswlib-wasm (WASM) which isn't available in Node.
-// Mock it so we can import the pure-math helpers from umap.ts.
-vi.mock('../hnsw-knn', () => ({ computeKNN: vi.fn(), computeKNNWithIndex: vi.fn() }));
+import { describe, it, expect } from 'vitest';
 
 import { findAB, computeEpochsPerSample, pruneGraph } from '../umap';
 

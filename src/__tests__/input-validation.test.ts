@@ -1,66 +1,22 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// Mock the HNSW wrapper (WASM is unavailable in Node) with an exact
-// brute-force k-NN (self included at column 0, like the real wrapper) so
-// results depend on the actual input values. The fake
-// index records dispose() calls and refuses to search once disposed, like the
-// real one.
-vi.mock('../hnsw-knn', () => {
-  type Rows = ArrayLike<number>[];
-
-  const dist = (a: ArrayLike<number>, b: ArrayLike<number>) => {
-    let s = 0;
-    for (let d = 0; d < a.length; d++) s += (a[d] - b[d]) ** 2;
-    return Math.sqrt(s);
-  };
-
-  const search = (train: Rows, query: ArrayLike<number>, k: number) => {
-    const order = train
-      .map((row, j) => ({ j, d: dist(query, row) }))
-      .sort((a, b) => a.d - b.d || a.j - b.j)
-      .slice(0, k);
-    return { idx: order.map((o) => o.j), dst: order.map((o) => o.d) };
-  };
-
-  const computeKNNWithIndex = vi.fn(async (vectors: Rows, k: number) => {
-    const train = vectors.map((v) => Array.from(v));
-    const indices: number[][] = [];
-    const distances: number[][] = [];
-    train.forEach((row, i) => {
-      const { idx, dst } = search(train, row, k);
-      indices.push(idx);
-      distances.push(dst);
-    });
-    let disposed = false;
-    const index = {
-      searchKnn: vi.fn((queries: Rows, kq: number) => {
-        if (disposed) throw new Error('HNSW index has been disposed');
-        const out = queries.map((q) => search(train, q, kq));
-        return { indices: out.map((o) => o.idx), distances: out.map((o) => o.dst) };
-      }),
-      dispose: vi.fn(() => {
-        disposed = true;
-      }),
-    };
-    return { knn: { indices, distances }, index };
-  });
-
-  return { computeKNNWithIndex };
+// The real exact k-NN search (on the CPU: no WebGPU is installed here),
+// wrapped in a spy to check the neighbor counts it is asked for.
+vi.mock('../knn', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../knn')>();
+  return { ...mod, computeKnn: vi.fn(mod.computeKnn) };
 });
 
 import { UMAP, fit } from '../umap';
-import { computeKNNWithIndex } from '../hnsw-knn';
+import { computeKnn } from '../knn';
 import { normalizeInput } from '../input';
 
-const knnMock = vi.mocked(computeKNNWithIndex);
+const knnMock = vi.mocked(computeKnn);
 
-/** Index object returned by the n-th computeKNNWithIndex call. */
-async function indexOfCall(n: number) {
-  const { index } = await knnMock.mock.results[n].value;
-  return index as unknown as {
-    searchKnn: ReturnType<typeof vi.fn>;
-    dispose: ReturnType<typeof vi.fn>;
-  };
+/** The model's cached k-NN stage (private). */
+function knnStage(umap: UMAP): { n: number; dim: number; data: Float32Array } | null {
+  return (umap as unknown as { _knnStage: { n: number; dim: number; data: Float32Array } | null })
+    ._knnStage;
 }
 
 /** Two loose clusters; values rounded to float32 so every input form is identical. */
@@ -170,6 +126,15 @@ describe('input validation', () => {
       expect(knnMock).not.toHaveBeenCalled();
     });
 
+    it('rejects values beyond the float32 range', async () => {
+      const rows = makeVectors(5, 4);
+      rows[4][3] = 1e39;
+      await expect(new UMAP({ nNeighbors: 3 }).fit(rows)).rejects.toThrow(
+        'point 4 has a value outside the float32 range at dimension 3'
+      );
+      expect(knnMock).not.toHaveBeenCalled();
+    });
+
     it('requires at least 2 points', async () => {
       await expect(new UMAP().fit([[1, 2, 3]])).rejects.toThrow(
         'UMAP.fit(): at least 2 points are required'
@@ -179,14 +144,16 @@ describe('input validation', () => {
     it('clamps nNeighbors to n - 1 when n <= nNeighbors', async () => {
       const umap = new UMAP({ nNeighbors: 15, nEpochs: 10, seed: 1 });
       await umap.fit(makeVectors(6, 4));
-      expect(knnMock).toHaveBeenCalledWith(expect.anything(), 5, expect.anything());
+      expect(knnMock).toHaveBeenCalledTimes(1);
+      expect(knnMock.mock.calls[0][0]).toMatchObject({ n: 6, k: 5 });
       expect(umap.embedding!.length).toBe(6 * 2);
       expectFinite(umap.embedding!);
 
       // transform() reuses the clamped neighbor count.
       const out = await umap.transform(makeVectors(3, 4, 100));
-      const index = await indexOfCall(0);
-      expect(index.searchKnn).toHaveBeenCalledWith(expect.anything(), 5);
+      expect(knnMock).toHaveBeenCalledTimes(2);
+      expect(knnMock.mock.calls[1][0]).toMatchObject({ n: 6, k: 5 });
+      expect(knnMock.mock.calls[1][0].queries).toHaveLength(3 * 4);
       expect(out.length).toBe(3 * 2);
       expectFinite(out);
     });
@@ -303,6 +270,21 @@ describe('input validation', () => {
       expect(Array.from(fromFlat)).toEqual(Array.from(fromRows));
     });
 
+    it('the model keeps its own copy of the training data', async () => {
+      const opts = { nNeighbors: 4, nEpochs: 20, seed: 7 };
+      const queries = makeVectors(3, 4, 50);
+      const flat = flatten(makeVectors(12, 4));
+      const umap = new UMAP(opts);
+      await umap.fit(flat);
+      flat.data.fill(0); // the caller reuses its buffer after the fit
+
+      const untouched = new UMAP(opts);
+      await untouched.fit(flatten(makeVectors(12, 4)));
+      expect(Array.from(await umap.transform(queries))).toEqual(
+        Array.from(await untouched.transform(queries))
+      );
+    });
+
     it('transform() accepts every input form', async () => {
       const queries = makeVectors(3, 4, 50);
       const results: number[][] = [];
@@ -317,18 +299,18 @@ describe('input validation', () => {
   });
 
   describe('dispose()', () => {
-    it('releases the index; transform() then throws', async () => {
+    it('drops the cached stages; transform() then throws', async () => {
       const umap = new UMAP({ nNeighbors: 3, nEpochs: 5 });
       await umap.fit(makeVectors(10, 4));
-      const index = await indexOfCall(0);
+      expect(knnStage(umap)).not.toBeNull();
 
       umap.dispose();
-      expect(index.dispose).toHaveBeenCalledTimes(1);
+      expect(knnStage(umap)).toBeNull();
       expect(umap.embedding).not.toBeNull(); // embedding is kept
       await expect(umap.transform(makeVectors(2, 4))).rejects.toThrow(/disposed/);
 
       umap.dispose(); // second call is a no-op
-      expect(index.dispose).toHaveBeenCalledTimes(1);
+      expect(knnStage(umap)).toBeNull();
     });
 
     it('fit() after dispose() makes transform() usable again', async () => {
@@ -339,23 +321,21 @@ describe('input validation', () => {
       await expect(umap.transform(makeVectors(2, 4))).resolves.toBeInstanceOf(Float32Array);
     });
 
-    it('refitting disposes the previous index', async () => {
+    it('refitting replaces the training data', async () => {
       const umap = new UMAP({ nNeighbors: 3, nEpochs: 5 });
       await umap.fit(makeVectors(10, 4));
       await umap.fit(makeVectors(8, 3));
-      const first = await indexOfCall(0);
-      const second = await indexOfCall(1);
-      expect(first.dispose).toHaveBeenCalledTimes(1);
-      expect(second.dispose).not.toHaveBeenCalled();
+      expect(knnStage(umap)).toMatchObject({ n: 8, dim: 3 });
       // The model now expects the new dimensionality.
       await expect(umap.transform(makeVectors(2, 3))).resolves.toHaveLength(2 * 2);
       await expect(umap.transform(makeVectors(2, 4))).rejects.toThrow(/fitted on 3/);
     });
 
-    it('a failed refit keeps the previous model and frees the new index', async () => {
+    it('a failed refit keeps the previous model', async () => {
       const umap = new UMAP({ nNeighbors: 3, nEpochs: 5 });
       await umap.fit(makeVectors(10, 4));
       const before = umap.embedding;
+      const stage = knnStage(umap);
 
       // Make the layout stage (pruning + init + SGD start) fail on the next fit().
       vi.spyOn(
@@ -364,10 +344,7 @@ describe('input validation', () => {
       ).mockRejectedValueOnce(new Error('boom'));
       await expect(umap.fit(makeVectors(6, 3))).rejects.toThrow('boom');
 
-      const first = await indexOfCall(0);
-      const failed = await indexOfCall(1);
-      expect(failed.dispose).toHaveBeenCalledTimes(1);
-      expect(first.dispose).not.toHaveBeenCalled();
+      expect(knnStage(umap)).toBe(stage);
       expect(umap.embedding).toBe(before);
       await expect(umap.transform(makeVectors(2, 4))).resolves.toHaveLength(2 * 2);
     });

@@ -8,7 +8,7 @@
 import { UMAP, isWebGPUAvailable } from '../../src/index';
 import type { UMAPBackend } from '../../src/index';
 
-/** k-NN is searched once for this many neighbors; the slider stays below it. */
+/** The exact k-NN is searched once for this many neighbors; the slider stays below it. */
 const MAX_NEIGHBORS = 50;
 const DIM = 32;
 const CLUSTERS = 10;
@@ -115,7 +115,7 @@ async function load(n: number): Promise<void> {
   });
   const t0 = performance.now();
   try {
-    // k-NN search, fuzzy graph and spectral initialisation; no epochs yet.
+    // Exact k-NN search, fuzzy graph and spectral initialisation; no epochs yet.
     await umap.initializeFit(vectors);
     labels = l;
     embedding = umap.embedding;
@@ -227,17 +227,26 @@ function draw(): void {
   }
 }
 
+/**
+ * Where the k-NN search of the current model ran. Not part of the public API:
+ * the demo reads the model's private stage cache to show it.
+ */
+function knnBackend(): string {
+  const stage = (umap as unknown as { _knnStage?: { knn: { backend: string } } | null })?._knnStage;
+  return stage?.knn.backend ?? '—';
+}
+
 function showStatus(): void {
   const lines = [
     `WebGPU: ${isWebGPUAvailable() ? 'available' : 'not available'}`,
-    `backend: ${backendSelect.value} → ${umap?.activeBackend ?? '—'}`,
+    `backend: ${backendSelect.value} → k-NN ${knnBackend()}, SGD ${umap?.activeBackend ?? '—'}`,
   ];
   if (loading) {
     lines.push('computing k-NN, graph and init…');
   } else if (umap) {
     lines.push(
       `epoch: ${umap.epoch} / ${umap.totalEpochs}${umap.isFinished ? ' (done)' : ''}`,
-      `points: ${labels.length.toLocaleString()} × ${DIM}D (k-NN up to ${MAX_NEIGHBORS})`,
+      `points: ${labels.length.toLocaleString()} × ${DIM}D (exact k-NN, ${MAX_NEIGHBORS} neighbors)`,
       `init (k-NN + graph + spectral): ${initMs.toFixed(0)} ms`,
       `step + readback: ${frameMs.toFixed(1)} ms` +
         (readMs > SLOW_READ_MS ? ` (reading every ${SLOW_READ_EVERY} frames)` : ''),
@@ -246,6 +255,7 @@ function showStatus(): void {
   }
   statusEl.textContent = lines.join('\n');
   statusEl.dataset.backend = umap?.activeBackend ?? '';
+  statusEl.dataset.knnBackend = knnBackend() === '—' ? '' : knnBackend();
   statusEl.dataset.epoch = String(umap?.epoch ?? 0);
 }
 

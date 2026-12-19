@@ -26,12 +26,6 @@
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';
-import { vi } from 'vitest';
-
-vi.mock('../hnsw-knn', () => ({
-  computeKNN: vi.fn(),
-  computeKNNWithIndex: vi.fn(),
-}));
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';

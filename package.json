@@ -1,7 +1,7 @@
 {
   "name": "@radames/umap-gpu",
   "version": "0.0.0",
-  "description": "UMAP with HNSW kNN and WebGPU-accelerated SGD",
+  "description": "UMAP for the browser: exact k-NN and SGD on WebGPU, with a CPU fallback",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -24,7 +24,7 @@
     "umap",
     "dimensionality-reduction",
     "webgpu",
-    "hnsw",
+    "knn",
     "machine-learning",
     "gpu"
   ],
@@ -46,9 +46,6 @@
     "docs:generate": "npm run build && api-extractor run && npm run docs:build",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
-  },
-  "dependencies": {
-    "hnswlib-wasm": "^0.8.2"
   },
   "devDependencies": {
     "@microsoft/api-extractor": "^7.57.6",

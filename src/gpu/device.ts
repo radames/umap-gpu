@@ -6,6 +6,7 @@
 
 import sgdShaderCode from './shaders/sgd.wgsl?raw';
 import applyForcesShaderCode from './shaders/apply-forces.wgsl?raw';
+import knnShaderCode from './shaders/knn.wgsl?raw';
 
 let cachedDevice: GPUDevice | null = null;
 let pendingDevice: Promise<GPUDevice | null> | null = null;
@@ -28,12 +29,21 @@ export async function getGPUDevice(): Promise<GPUDevice | null> {
   pendingDevice = (async () => {
     const adapter = await navigator.gpu.requestAdapter();
     if (!adapter) return null;
-    const device = await adapter.requestDevice();
+    // The k-NN search binds the whole training matrix as one storage buffer:
+    // ask for the adapter's buffer limits instead of the 128 MiB / 256 MiB
+    // defaults.
+    const device = await adapter.requestDevice({
+      requiredLimits: {
+        maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+        maxBufferSize: adapter.limits.maxBufferSize,
+      },
+    });
     cachedDevice = device;
     // Clear the device and everything compiled for it if the device is lost.
     device.lost.then(() => {
       if (cachedDevice === device) cachedDevice = null;
       pipelineCache.delete(device);
+      knnPipelineCache.delete(device);
     });
     return device;
   })();
@@ -70,6 +80,26 @@ export function getSgdPipelines(device: GPUDevice): Promise<SgdPipelines> {
     pipelineCache.set(device, entry);
     entry.catch(() => {
       if (pipelineCache.get(device) === entry) pipelineCache.delete(device);
+    });
+  }
+  return entry;
+}
+
+const knnPipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
+
+/**
+ * The exact k-NN compute pipeline for `device`, compiled once per device like
+ * the SGD pipelines (and dropped on device loss or compilation failure).
+ *
+ * @internal
+ */
+export function getKnnPipeline(device: GPUDevice): Promise<GPUComputePipeline> {
+  let entry = knnPipelineCache.get(device);
+  if (!entry) {
+    entry = createPipeline(device, knnShaderCode);
+    knnPipelineCache.set(device, entry);
+    entry.catch(() => {
+      if (knnPipelineCache.get(device) === entry) knnPipelineCache.delete(device);
     });
   }
   return entry;

@@ -5,7 +5,7 @@
  * i.e. one that genuinely reflects the high-dimensional structure — rather
  * than just checking types and shapes.
  *
- * No WASM / WebGPU is needed: kNN is computed exactly (self included at
+ * No WebGPU is needed: kNN is computed exactly (self included at
  * column 0, as in umap-learn) and the CPU-SGD path is exercised directly.
  *
  * The core property under test is **topology preservation**: two
@@ -16,13 +16,7 @@
  * together and repulsion pushes the two groups apart — regardless of random
  * initialisation.
  */
-import { describe, it, expect, vi } from 'vitest';
-
-// Mock hnsw-knn so the umap.ts module can be imported in Node without WASM.
-vi.mock('../hnsw-knn', () => ({
-  computeKNN: vi.fn(),
-  computeKNNWithIndex: vi.fn(),
-}));
+import { describe, it, expect } from 'vitest';
 
 import { computeFuzzySimplicialSet } from '../fuzzy-set';
 import { computeEpochsPerSample, findAB } from '../umap';

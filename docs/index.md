@@ -4,7 +4,7 @@ layout: home
 hero:
   name: 'umap-gpu'
   text: 'GPU-accelerated UMAP'
-  tagline: Embed millions of high-dimensional vectors into 2D in seconds — not minutes.
+  tagline: UMAP in the browser. The layout runs on WebGPU, and you can step it frame by frame.
   actions:
     - theme: brand
       text: Get Started
@@ -18,10 +18,12 @@ hero:
       target: _self
 
 features:
-  - title: WebGPU Acceleration
-    details: The SGD optimization loop runs across thousands of GPU shader cores in parallel. Expect dramatic speedups on large datasets compared to CPU-only UMAP.
-  - title: HNSW k-NN
-    details: Uses hnswlib-wasm for O(n log n) approximate nearest neighbor search — fast and accurate regardless of dataset size.
-  - title: Transparent CPU Fallback
-    details: When WebGPU is unavailable, umap-gpu silently falls back to an identical CPU implementation. Same API, same output, everywhere.
+  - title: WebGPU layout
+    details: The optimization runs in compute shaders. In Chrome on an Apple-silicon Mac, 500 epochs over 2,000 points take about a second.
+  - title: Follows umap-learn
+    details: Graph construction, initialization and the optimization schedule match umap-learn 0.6.1 and are tested against its output.
+  - title: Real-time API
+    details: Run a few epochs per frame, change parameters mid-run, or cancel. Only the stages a change affects are recomputed.
+  - title: CPU fallback
+    details: Without WebGPU, or below 512 points, the same pipeline runs on the CPU.
 ---

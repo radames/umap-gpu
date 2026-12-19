@@ -2,7 +2,7 @@
 
 UMAP dimensionality reduction with WebGPU-accelerated SGD and HNSW approximate nearest neighbors.
 
-Embed millions of high-dimensional vectors into 2D in seconds — not minutes.
+UMAP in the browser. The layout runs on WebGPU, and you can step it frame by frame for real-time use. [Live demo](https://radames.github.io/umap-gpu/demo/).
 
 ## Why GPU?
 

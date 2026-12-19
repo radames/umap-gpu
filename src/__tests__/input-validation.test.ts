@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // Mock the HNSW wrapper (WASM is unavailable in Node) with an exact
-// brute-force k-NN so results depend on the actual input values. The fake
+// brute-force k-NN (self included at column 0, like the real wrapper) so
+// results depend on the actual input values. The fake
 // index records dispose() calls and refuses to search once disposed, like the
 // real one.
 vi.mock('../hnsw-knn', () => {
@@ -13,10 +14,9 @@ vi.mock('../hnsw-knn', () => {
     return Math.sqrt(s);
   };
 
-  const search = (train: Rows, query: ArrayLike<number>, k: number, skip = -1) => {
+  const search = (train: Rows, query: ArrayLike<number>, k: number) => {
     const order = train
       .map((row, j) => ({ j, d: dist(query, row) }))
-      .filter(({ j }) => j !== skip)
       .sort((a, b) => a.d - b.d || a.j - b.j)
       .slice(0, k);
     return { idx: order.map((o) => o.j), dst: order.map((o) => o.d) };
@@ -27,7 +27,7 @@ vi.mock('../hnsw-knn', () => {
     const indices: number[][] = [];
     const distances: number[][] = [];
     train.forEach((row, i) => {
-      const { idx, dst } = search(train, row, k, i);
+      const { idx, dst } = search(train, row, k);
       indices.push(idx);
       distances.push(dst);
     });
@@ -228,6 +228,15 @@ describe('input validation', () => {
       [{ minDist: -0.1 }, /minDist must be in \[0, spread\]/],
       [{ minDist: 2, spread: 1 }, /minDist must be in \[0, spread\]/],
       [{ minDist: NaN }, /minDist must be in \[0, spread\]/],
+      [{ learningRate: -1 }, /learningRate must be a non-negative number/],
+      [{ learningRate: NaN }, /learningRate must be a non-negative number/],
+      [{ repulsionStrength: -0.5 }, /repulsionStrength must be a non-negative number/],
+      [{ repulsionStrength: Infinity }, /repulsionStrength must be a non-negative number/],
+      [{ negativeSampleRate: -1 }, /negativeSampleRate must be a non-negative number/],
+      [{ localConnectivity: -1 }, /localConnectivity must be a non-negative number/],
+      [{ setOpMixRatio: -0.1 }, /setOpMixRatio must be in \[0, 1\]/],
+      [{ setOpMixRatio: 1.5 }, /setOpMixRatio must be in \[0, 1\]/],
+      [{ setOpMixRatio: NaN }, /setOpMixRatio must be in \[0, 1\]/],
     ])('rejects %o', (opts, message) => {
       expect(() => new UMAP(opts)).toThrow(message);
     });
@@ -235,6 +244,39 @@ describe('input validation', () => {
     it('accepts boundary values', () => {
       expect(() => new UMAP({ nNeighbors: 2, nEpochs: 0, minDist: 0 })).not.toThrow();
       expect(() => new UMAP({ minDist: 1, spread: 1 })).not.toThrow();
+      expect(
+        () =>
+          new UMAP({
+            learningRate: 0,
+            repulsionStrength: 0,
+            negativeSampleRate: 0,
+            localConnectivity: 0,
+            setOpMixRatio: 0,
+          })
+      ).not.toThrow();
+      expect(() => new UMAP({ setOpMixRatio: 1, negativeSampleRate: 2.5 })).not.toThrow();
+    });
+
+    it.each([
+      { learningRate: 0.5 },
+      { repulsionStrength: 0.2 },
+      { negativeSampleRate: 1 },
+      { localConnectivity: 2 },
+      { setOpMixRatio: 0.3 },
+    ])('%o is used by fit()', async (opt) => {
+      const rows = makeVectors(16, 4);
+      const base = { nNeighbors: 5, nEpochs: 30, seed: 11 };
+      const ref = await fit(rows, base);
+      const changed = await fit(rows, { ...base, ...opt });
+      expectFinite(changed);
+      expect(Array.from(changed)).not.toEqual(Array.from(ref));
+    });
+
+    it('learningRate 0 leaves the initial layout unchanged', async () => {
+      const rows = makeVectors(16, 4);
+      const init = await fit(rows, { nNeighbors: 5, nEpochs: 0, seed: 5 });
+      const frozen = await fit(rows, { nNeighbors: 5, nEpochs: 30, seed: 5, learningRate: 0 });
+      expect(Array.from(frozen)).toEqual(Array.from(init));
     });
 
     it('fit() validates options too', async () => {

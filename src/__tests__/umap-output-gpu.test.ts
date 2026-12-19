@@ -21,8 +21,9 @@ vi.mock('../hnsw-knn', () => ({
 }));
 
 import { computeFuzzySimplicialSet } from '../fuzzy-set';
-import { computeEpochsPerSample } from '../umap';
+import { computeEpochsPerSample, findAB } from '../umap';
 import { GPUSgd } from '../gpu/sgd';
+import { exactKnn } from './test-helpers';
 
 // ─── WebGPU availability ──────────────────────────────────────────────────────
 
@@ -31,35 +32,6 @@ const webGPUAvailable: boolean =
   (globalThis as Record<string, unknown>).__webGPUAvailable === true;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-/** Exact (brute-force) k-NN — no WASM required. */
-function bruteForceKNN(
-  vectors: number[][],
-  k: number
-): { indices: number[][]; distances: number[][] } {
-  const n = vectors.length;
-  const dim = vectors[0].length;
-  const outIdx: number[][] = [];
-  const outDist: number[][] = [];
-
-  for (let i = 0; i < n; i++) {
-    const dists: Array<{ idx: number; d: number }> = [];
-    for (let j = 0; j < n; j++) {
-      if (j === i) continue;
-      let d = 0;
-      for (let dd = 0; dd < dim; dd++) {
-        const diff = vectors[i][dd] - vectors[j][dd];
-        d += diff * diff;
-      }
-      dists.push({ idx: j, d: Math.sqrt(d) });
-    }
-    dists.sort((a, b) => a.d - b.d);
-    outIdx.push(dists.slice(0, k).map((x) => x.idx));
-    outDist.push(dists.slice(0, k).map((x) => x.d));
-  }
-
-  return { indices: outIdx, distances: outDist };
-}
 
 /**
  * Two deterministic clusters, well-separated in `dim`-dimensional space.
@@ -104,9 +76,9 @@ function dist2D(emb: Float32Array, i: number, j: number): number {
 
 const N_PER_CLUSTER = 12;
 const DIM = 6;
-const N_NEIGHBORS = 5;
+const N_NEIGHBORS = 6; // includes self
 const N_EPOCHS = 500;
-const UMAP_PARAMS = { a: 1.9292, b: 0.7915, gamma: 1.0, negativeSampleRate: 5 };
+const UMAP_PARAMS = { ...findAB(0.1, 1.0), gamma: 1.0, negativeSampleRate: 5 };
 
 // ─── GPU suite ────────────────────────────────────────────────────────────────
 
@@ -136,7 +108,7 @@ describe.skipIf(!webGPUAvailable)('UMAP end-to-end output correctness (WebGPU pa
     const { vectors, labels: l } = makeTwoClusters(N_PER_CLUSTER, DIM);
     labels = l;
 
-    const { indices, distances } = bruteForceKNN(vectors, N_NEIGHBORS);
+    const { indices, distances } = exactKnn(vectors, N_NEIGHBORS);
     const graph = computeFuzzySimplicialSet(indices, distances, N_NEIGHBORS);
     const epochsPerSample = computeEpochsPerSample(graph.vals, N_EPOCHS);
 
@@ -189,10 +161,7 @@ describe.skipIf(!webGPUAvailable)('UMAP end-to-end output correctness (WebGPU pa
   // ── 2. Topology preservation ─────────────────────────────────────────────
 
   it('kNN graph only carries within-cluster edges (precondition)', () => {
-    const { indices } = bruteForceKNN(
-      makeTwoClusters(N_PER_CLUSTER, DIM).vectors,
-      N_NEIGHBORS
-    );
+    const { indices } = exactKnn(makeTwoClusters(N_PER_CLUSTER, DIM).vectors, N_NEIGHBORS);
     for (let i = 0; i < n; i++) {
       for (const j of indices[i]) {
         expect(labels[j]).toBe(labels[i]);
@@ -263,14 +232,16 @@ describe.skipIf(!webGPUAvailable)('UMAP end-to-end output correctness (WebGPU pa
     }
   });
 
-  // ── 3. GPU epoch_of_next_sample initialisation (Bug 4) ───────────────────
+  // ── 3. GPU epoch_of_next_sample initialisation ──────────────────────────
   //
-  // The GPU shader initialises epoch_of_next_sample = epochsPerSample (not 0),
-  // matching the Python reference. Verify with a 2-node, 1-epoch run: if the
-  // fix is correct, nothing moves; if regressed the edge fires in epoch 0.
+  // epoch_of_next_sample starts at epochsPerSample (≥ 1), as in umap-learn.
+  // Verify with a 2-node, 1-epoch run: nothing may move in epoch 0.
+
+  // Two points, each other's only neighbour (k = 2 counts self).
+  const pairKnn = { indices: [[0, 1], [1, 0]], distances: [[0, 0.5], [0, 0.5]] };
 
   it('GPU: edges do not fire at epoch 0 — epoch_of_next_sample is deferred', async () => {
-    const graph = computeFuzzySimplicialSet([[1], [0]], [[0.5], [0.5]], 1);
+    const graph = computeFuzzySimplicialSet(pairKnn.indices, pairKnn.distances, 2);
     const eps = computeEpochsPerSample(graph.vals, 100); // eps[0] >= 1.0
     const initial = new Float32Array([5, 0, -5, 0]);
     const before = new Float32Array(initial);
@@ -298,7 +269,7 @@ describe.skipIf(!webGPUAvailable)('UMAP end-to-end output correctness (WebGPU pa
     // Same 2-node graph but run 2 epochs. The edge fires at epoch 1.
     // gamma=0 disables repulsion so only attraction forces apply, making the
     // direction of movement deterministic (nodes must move closer together).
-    const graph = computeFuzzySimplicialSet([[1], [0]], [[0.5], [0.5]], 1);
+    const graph = computeFuzzySimplicialSet(pairKnn.indices, pairKnn.distances, 2);
     const eps = computeEpochsPerSample(graph.vals, 100);
     const initial = new Float32Array([5, 0, -5, 0]);
     const before = new Float32Array(initial);

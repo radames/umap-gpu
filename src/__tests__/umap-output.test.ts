@@ -5,8 +5,8 @@
  * i.e. one that genuinely reflects the high-dimensional structure — rather
  * than just checking types and shapes.
  *
- * No WASM / WebGPU is needed: kNN is computed by brute-force (feasible for
- * the small datasets used here) and the CPU-SGD path is exercised directly.
+ * No WASM / WebGPU is needed: kNN is computed exactly (self included at
+ * column 0, as in umap-learn) and the CPU-SGD path is exercised directly.
  *
  * The core property under test is **topology preservation**: two
  * well-separated clusters in high-D space must remain well-separated in the
@@ -27,37 +27,9 @@ vi.mock('../hnsw-knn', () => ({
 import { computeFuzzySimplicialSet } from '../fuzzy-set';
 import { computeEpochsPerSample, findAB } from '../umap';
 import { cpuSgd } from '../fallback/cpu-sgd';
+import { exactKnn } from './test-helpers';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-
-/** Exact (brute-force) k-NN — no WASM required. */
-function bruteForceKNN(
-  vectors: number[][],
-  k: number
-): { indices: number[][]; distances: number[][] } {
-  const n = vectors.length;
-  const dim = vectors[0].length;
-  const outIdx: number[][] = [];
-  const outDist: number[][] = [];
-
-  for (let i = 0; i < n; i++) {
-    const dists: Array<{ idx: number; d: number }> = [];
-    for (let j = 0; j < n; j++) {
-      if (j === i) continue;
-      let d = 0;
-      for (let dd = 0; dd < dim; dd++) {
-        const diff = vectors[i][dd] - vectors[j][dd];
-        d += diff * diff;
-      }
-      dists.push({ idx: j, d: Math.sqrt(d) });
-    }
-    dists.sort((a, b) => a.d - b.d);
-    outIdx.push(dists.slice(0, k).map((x) => x.idx));
-    outDist.push(dists.slice(0, k).map((x) => x.d));
-  }
-
-  return { indices: outIdx, distances: outDist };
-}
 
 /**
  * Two deterministic clusters, well-separated in `dim`-dimensional space.
@@ -102,16 +74,16 @@ function dist2D(emb: Float32Array, i: number, j: number): number {
 
 const N_PER_CLUSTER = 12;
 const DIM = 6;
-const N_NEIGHBORS = 5;   // all within the same cluster given the large separation
+const N_NEIGHBORS = 6;   // includes self; all within the same cluster given the large separation
 const N_EPOCHS = 500;
-const UMAP_PARAMS = { a: 1.9292, b: 0.7915 }; // standard minDist=0.1, spread=1.0
+const UMAP_PARAMS = findAB(0.1, 1.0); // umap-learn defaults minDist=0.1, spread=1.0
 
 /** Build the full pipeline once and reuse across tests. */
 function buildEmbedding(): { embedding: Float32Array; labels: number[]; n: number } {
   const { vectors, labels } = makeTwoClusters(N_PER_CLUSTER, DIM);
   const n = vectors.length; // 24
 
-  const { indices, distances } = bruteForceKNN(vectors, N_NEIGHBORS);
+  const { indices, distances } = exactKnn(vectors, N_NEIGHBORS);
   const graph = computeFuzzySimplicialSet(indices, distances, N_NEIGHBORS);
   const epochsPerSample = computeEpochsPerSample(graph.vals, N_EPOCHS);
 
@@ -163,13 +135,10 @@ describe('UMAP end-to-end output correctness (CPU path)', () => {
   // ── 2. Topology preservation ──────────────────────────────────────────────
 
   it('kNN graph only carries within-cluster edges (precondition)', () => {
-    // Verify the brute-force kNN found only same-cluster neighbours.
+    // Verify the exact kNN found only same-cluster neighbours.
     // If this fails, the cluster separation is too small and the topology
     // test below would be testing the wrong thing.
-    const { indices } = bruteForceKNN(
-      makeTwoClusters(N_PER_CLUSTER, DIM).vectors,
-      N_NEIGHBORS
-    );
+    const { indices } = exactKnn(makeTwoClusters(N_PER_CLUSTER, DIM).vectors, N_NEIGHBORS);
     for (let i = 0; i < n; i++) {
       for (const j of indices[i]) {
         expect(labels[j]).toBe(labels[i]);
@@ -244,13 +213,16 @@ describe('UMAP end-to-end output correctness (CPU path)', () => {
     }
   });
 
-  // ── 3. epochOfNextSample initialisation (Bug 4) ───────────────────────────
+  // ── 3. epochOfNextSample initialisation ───────────────────────────────────
+
+  // Two points, each other's only neighbour (k = 2 counts self).
+  const pairKnn = { indices: [[0, 1], [1, 0]], distances: [[0, 0.5], [0, 0.5]] };
 
   it('edges do not fire at epoch 0 — they are deferred by epochsPerSample', () => {
-    // Build a 2-node graph with one edge. With epochsPerSample = [1.0],
-    // the Bug 4 fix sets epochOfNextSample = [1.0], so the edge skips epoch 0.
+    // umap-learn starts epoch_of_next_sample at epochs_per_sample (≥ 1) and
+    // runs epochs n = 0..nEpochs-1, so nothing fires in epoch 0.
     // We verify by running 1 epoch (only epoch 0) and checking nothing moved.
-    const graph = computeFuzzySimplicialSet([[1], [0]], [[0.5], [0.5]], 1);
+    const graph = computeFuzzySimplicialSet(pairKnn.indices, pairKnn.distances, 2);
     const eps = computeEpochsPerSample(graph.vals, 100); // all eps ≥ 1.0
     const embedding2 = new Float32Array([5, 0, -5, 0]);
     const before = new Float32Array(embedding2);
@@ -266,7 +238,7 @@ describe('UMAP end-to-end output correctness (CPU path)', () => {
   it('edges fire on the second epoch after initialisation', () => {
     // Same setup but run 2 epochs (epoch 0 and epoch 1). The edge fires at
     // epoch 1 and both nodes must move.
-    const graph = computeFuzzySimplicialSet([[1], [0]], [[0.5], [0.5]], 1);
+    const graph = computeFuzzySimplicialSet(pairKnn.indices, pairKnn.distances, 2);
     const eps = computeEpochsPerSample(graph.vals, 100);
     const embedding2 = new Float32Array([5, 0, -5, 0]);
     const before = new Float32Array(embedding2);
@@ -280,7 +252,7 @@ describe('UMAP end-to-end output correctness (CPU path)', () => {
     expect(changed).toBe(true);
   });
 
-  // ── 4. findAB curve fit quality (Bug 6) ───────────────────────────────────
+  // ── 4. findAB curve fit quality ─────────────────────────────────────────
 
   it('LM-fitted a,b produce a curve that passes through the smooth-step target within 5%', () => {
     // The LM fit minimises squared error against a smooth-step target.

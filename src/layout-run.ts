@@ -15,15 +15,19 @@ export type UMAPBackend = 'auto' | 'gpu' | 'cpu';
 /**
  * Smallest dataset for which `backend: 'auto'` uses the GPU.
  *
- * Below this many points the CPU optimizer finishes an epoch faster than a
- * GPU round trip (queue submission + `onSubmittedWorkDone` + readback), so the
- * CPU is both quicker and smoother for real-time use. Measured with
- * `benchmark/realtime.ts`; see docs/guide/configuration.md for the numbers.
- * It is a heuristic: force `backend` when you know your hardware.
+ * Below this the CPU optimizer costs at most a few milliseconds per animation
+ * frame and avoids starting the GPU (device, buffers) and its per-frame
+ * readback latency. Above it the CPU blocks the main thread for longer each
+ * frame while the GPU stays around a millisecond. On the one machine measured
+ * (`npm run bench:realtime`, Apple GPU, Node and headless Chrome) the GPU was
+ * already level at 100 points and ahead from 250; the threshold is set higher
+ * because GPUs with slower readback (discrete cards, other drivers) were not
+ * measured. A heuristic: set `backend` explicitly when you know your target
+ * hardware. See docs/guide/configuration.md for the numbers.
  *
  * @internal
  */
-export const AUTO_GPU_MIN_POINTS = 4096;
+export const AUTO_GPU_MIN_POINTS = 512;
 
 /** Resolve `'auto'` for a dataset of `n` points. @internal */
 export function resolveBackend(backend: UMAPBackend, n: number): 'gpu' | 'cpu' {

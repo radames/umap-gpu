@@ -3,29 +3,135 @@ import type { FuzzyGraph } from '../fuzzy-set.js';
 export interface CPUSgdParams {
   a: number;
   b: number;
+  /** Repulsion weight (umap-learn `repulsion_strength`). Default 1. */
   gamma?: number;
+  /** Negative samples per positive sample (umap-learn `negative_sample_rate`). Default 5. */
   negativeSampleRate?: number;
+  /** Initial learning rate (umap-learn `learning_rate`). Default 1. */
+  learningRate?: number;
+}
+
+/** Per-epoch learning rates of umap-learn's "compatibility" optimizer. */
+export function alphaSchedule(learningRate: number, nEpochs: number): Float64Array {
+  // `_create_alpha_schedule("compatibility")`: the first two epochs both use
+  // the initial rate, then it decays linearly: lr * (1 - (n - 1) / nEpochs).
+  const schedule = new Float64Array(nEpochs);
+  let alpha = learningRate;
+  for (let n = 0; n < nEpochs; n++) {
+    schedule[n] = alpha;
+    alpha = learningRate * (1 - n / nEpochs);
+  }
+  return schedule;
 }
 
 function clip(v: number): number {
-  return Math.max(-4.0, Math.min(4.0, v));
+  return v > 4 ? 4 : v < -4 ? -4 : v;
 }
 
 /**
- * CPU fallback SGD optimizer for environments without WebGPU.
+ * umap-learn's `optimize_layout_euclidean` with the default "compatibility"
+ * optimizer (`_optimize_layout_euclidean_single_epoch`), run sequentially:
+ * every update is applied immediately, in edge order.
  *
- * Mirrors the reference (and the GPU two-pass) implementation:
- *   - each active edge contributes one attraction step plus exactly
- *     `negativeSampleRate` repulsion steps against random vertices;
- *   - squared distances are floored at 1e-6;
- *   - gradients are accumulated into a forces buffer from the *current*
- *     embedding (Jacobi update) and applied once per epoch — matching the GPU
- *     path rather than the sequential (Gauss-Seidel) order.
+ * Per epoch n, each edge with `epoch_of_next_sample <= n` gets one attractive
+ * step (moving the tail too when `moveOther`), then
+ * `int((n - epoch_of_next_negative_sample) / epochs_per_negative_sample)`
+ * repulsive steps against uniformly drawn tail vertices, where
+ * `epochs_per_negative_sample = epochs_per_sample / negativeSampleRate`.
+ * Gradients are clipped to ±4; a zero distance gives no update.
+ */
+function optimizeLayout(
+  headEmbedding: Float32Array,
+  tailEmbedding: Float32Array,
+  head: Uint32Array,
+  tail: Uint32Array,
+  epochsPerSample: ArrayLike<number>,
+  nTailVertices: number,
+  dim: number,
+  nEpochs: number,
+  params: CPUSgdParams,
+  moveOther: boolean,
+  onProgress: ((epoch: number, nEpochs: number) => void) | undefined,
+  rng: () => number
+): void {
+  const { a, b, gamma = 1.0, negativeSampleRate = 5, learningRate = 1.0 } = params;
+  const nEdges = head.length;
+  const f32 = Math.fround;
+
+  const epochOfNextSample = Float64Array.from(epochsPerSample);
+  const epochsPerNegativeSample = new Float64Array(nEdges);
+  for (let e = 0; e < nEdges; e++) epochsPerNegativeSample[e] = epochsPerSample[e] / negativeSampleRate;
+  const epochOfNextNegativeSample = epochsPerNegativeSample.slice();
+  const alphas = alphaSchedule(learningRate, nEpochs);
+
+  for (let n = 0; n < nEpochs; n++) {
+    const alpha = alphas[n];
+    for (let e = 0; e < nEdges; e++) {
+      // Edges with no weight (epochs_per_sample == -1) never fire; umap-learn
+      // removes them before optimizing.
+      if (!(epochsPerSample[e] > 0) || epochOfNextSample[e] > n) continue;
+
+      const j = head[e];
+      const k = tail[e];
+      const cur = j * dim;
+      const oth = k * dim;
+
+      // rdist in float32, as in umap-learn.
+      let distSq = 0;
+      for (let d = 0; d < dim; d++) {
+        const diff = f32(headEmbedding[cur + d] - tailEmbedding[oth + d]);
+        distSq = f32(distSq + f32(diff * diff));
+      }
+      let gradCoeff = 0;
+      if (distSq > 0) {
+        gradCoeff = -2 * a * b * Math.pow(distSq, b - 1);
+        gradCoeff /= a * Math.pow(distSq, b) + 1;
+      }
+      for (let d = 0; d < dim; d++) {
+        const gradD = clip(gradCoeff * (headEmbedding[cur + d] - tailEmbedding[oth + d]));
+        headEmbedding[cur + d] += gradD * alpha;
+        if (moveOther) tailEmbedding[oth + d] += -gradD * alpha;
+      }
+
+      epochOfNextSample[e] += epochsPerSample[e];
+
+      const nNeg =
+        negativeSampleRate > 0
+          ? Math.trunc((n - epochOfNextNegativeSample[e]) / epochsPerNegativeSample[e])
+          : 0;
+      for (let p = 0; p < nNeg; p++) {
+        const kk = Math.floor(rng() * nTailVertices);
+        const neg = kk * dim;
+        let negDistSq = 0;
+        for (let d = 0; d < dim; d++) {
+          const diff = f32(headEmbedding[cur + d] - tailEmbedding[neg + d]);
+          negDistSq = f32(negDistSq + f32(diff * diff));
+        }
+        // Zero distance (including the point itself): no update.
+        if (!(negDistSq > 0)) continue;
+        let coeff = 2 * gamma * b;
+        coeff /= (0.001 + negDistSq) * (a * Math.pow(negDistSq, b) + 1);
+        if (!(coeff > 0)) continue;
+        for (let d = 0; d < dim; d++) {
+          const gradD = clip(coeff * (headEmbedding[cur + d] - tailEmbedding[neg + d]));
+          headEmbedding[cur + d] += gradD * alpha;
+        }
+      }
+      if (nNeg > 0) epochOfNextNegativeSample[e] += nNeg * epochsPerNegativeSample[e];
+    }
+    onProgress?.(n, nEpochs);
+  }
+}
+
+/**
+ * CPU SGD for fit(): umap-learn's sequential per-edge update on the symmetric
+ * graph, moving both endpoints of each attractive edge (`move_other=True`).
+ * Mutates and returns `embedding`.
  */
 export function cpuSgd(
   embedding: Float32Array,
   graph: FuzzyGraph,
-  epochsPerSample: Float32Array,
+  epochsPerSample: ArrayLike<number>,
   nVertices: number,
   nComponents: number,
   nEpochs: number,
@@ -33,90 +139,19 @@ export function cpuSgd(
   onProgress?: (epoch: number, nEpochs: number) => void,
   rng: () => number = Math.random
 ): Float32Array {
-  const { a, b, gamma = 1.0, negativeSampleRate = 5 } = params;
-  const nc = nComponents;
-  const nEdges = graph.rows.length;
-
-  const head = graph.rows;
-  const tail = graph.cols;
-
-  // Bug 4 fix: initialize to epochsPerSample (not 0), matching the reference —
-  // epoch_of_next_sample = epochs_per_sample.copy() — so no edge fires at
-  // epoch 0 (where alpha is at its maximum value of 1.0).
-  const epochOfNextSample = new Float32Array(epochsPerSample);
-
-  // Forces accumulator (Jacobi): filled from the current embedding each epoch,
-  // then applied so every edge sees the same positions within an epoch.
-  const forces = new Float32Array(nVertices * nc);
-
-  for (let epoch = 0; epoch < nEpochs; epoch++) {
-    onProgress?.(epoch, nEpochs);
-    const alpha = 1.0 - epoch / nEpochs;
-    forces.fill(0);
-
-    for (let edgeIdx = 0; edgeIdx < nEdges; edgeIdx++) {
-      if (epochOfNextSample[edgeIdx] > epoch) continue;
-
-      const i = head[edgeIdx];
-      const j = tail[edgeIdx];
-
-      // Attraction
-      let distSq = 0;
-      for (let d = 0; d < nc; d++) {
-        const diff = embedding[i * nc + d] - embedding[j * nc + d];
-        distSq += diff * diff;
-      }
-      distSq = Math.max(distSq, 1e-6);
-
-      // grad_coeff = -2ab * distSq^(b-1) / (1 + a*distSq^b)
-      const powB = Math.pow(distSq, b);
-      const gradCoeffAttr = (-2.0 * a * b * (powB / distSq)) / (a * powB + 1.0);
-
-      for (let d = 0; d < nc; d++) {
-        const diff = embedding[i * nc + d] - embedding[j * nc + d];
-        const grad = clip(gradCoeffAttr * diff);
-        forces[i * nc + d] += grad;
-        forces[j * nc + d] -= grad;
-      }
-
-      epochOfNextSample[edgeIdx] += epochsPerSample[edgeIdx];
-
-      // Repulsion: a fixed number of negative samples per active edge.
-      for (let s = 0; s < negativeSampleRate; s++) {
-        const kk = Math.floor(rng() * nVertices);
-
-        let negDistSq = 0;
-        for (let d = 0; d < nc; d++) {
-          const diff = embedding[i * nc + d] - embedding[kk * nc + d];
-          negDistSq += diff * diff;
-        }
-        negDistSq = Math.max(negDistSq, 1e-6);
-
-        const negPowB = Math.pow(negDistSq, b);
-        const gradCoeffRep =
-          (2.0 * gamma * b) / ((0.001 + negDistSq) * (a * negPowB + 1.0));
-
-        for (let d = 0; d < nc; d++) {
-          const diff = embedding[i * nc + d] - embedding[kk * nc + d];
-          forces[i * nc + d] += clip(gradCoeffRep * diff);
-        }
-      }
-    }
-
-    // Apply accumulated forces once per epoch.
-    for (let idx = 0; idx < forces.length; idx++) {
-      embedding[idx] += alpha * forces[idx];
-    }
-  }
-
+  optimizeLayout(
+    embedding, embedding, graph.rows, graph.cols, epochsPerSample,
+    nVertices, nComponents, nEpochs, params, true, onProgress, rng
+  );
   return embedding;
 }
 
 /**
- * CPU SGD for UMAP.transform(): optimizes only the new-point embeddings.
- * The training embedding is read-only; attraction pulls new points toward
- * their training neighbors, and repulsion pushes them away from random
- * training points.
+ * CPU SGD for UMAP.transform(): optimizes only the new-point embeddings
+ * (`move_other=False`). The training embedding is read-only; attraction pulls
+ * new points toward their training neighbors, and repulsion pushes them away
+ * from random training points. The caller passes umap-learn's transform
+ * learning rate (`learning_rate / 4`) in `params.learningRate`.
  *
  * @param embeddingNew   - New-point embeddings to optimize [nNew × nComponents]
  * @param embeddingTrain - Fixed training embeddings [nTrain × nComponents]
@@ -126,13 +161,13 @@ export function cpuSgd(
  * @param nTrain         - Number of training points
  * @param nComponents    - Embedding dimensionality
  * @param nEpochs        - Number of optimization epochs
- * @param params         - UMAP curve parameters
+ * @param params         - UMAP curve and optimizer parameters
  */
 export function cpuSgdTransform(
   embeddingNew: Float32Array,
   embeddingTrain: Float32Array,
   graph: FuzzyGraph,
-  epochsPerSample: Float32Array,
+  epochsPerSample: ArrayLike<number>,
   nNew: number,
   nTrain: number,
   nComponents: number,
@@ -141,73 +176,10 @@ export function cpuSgdTransform(
   onProgress?: (epoch: number, nEpochs: number) => void,
   rng: () => number = Math.random
 ): Float32Array {
-  const { a, b, gamma = 1.0, negativeSampleRate = 5 } = params;
-  const nc = nComponents;
-  const nEdges = graph.rows.length;
-
-  const head = graph.rows; // new-point indices
-  const tail = graph.cols; // training-point indices
-
-  const epochOfNextSample = new Float32Array(epochsPerSample);
-
-  // Forces accumulator over the new points only (training stays fixed).
-  const forces = new Float32Array(nNew * nc);
-
-  for (let epoch = 0; epoch < nEpochs; epoch++) {
-    onProgress?.(epoch, nEpochs);
-    const alpha = 1.0 - epoch / nEpochs;
-    forces.fill(0);
-
-    for (let edgeIdx = 0; edgeIdx < nEdges; edgeIdx++) {
-      if (epochOfNextSample[edgeIdx] > epoch) continue;
-
-      const i = head[edgeIdx]; // new point
-      const j = tail[edgeIdx]; // training neighbor
-
-      // Attraction: pull new point toward fixed training neighbor.
-      let distSq = 0;
-      for (let d = 0; d < nc; d++) {
-        const diff = embeddingNew[i * nc + d] - embeddingTrain[j * nc + d];
-        distSq += diff * diff;
-      }
-      distSq = Math.max(distSq, 1e-6);
-
-      const powB = Math.pow(distSq, b);
-      const gradCoeffAttr = (-2.0 * a * b * (powB / distSq)) / (a * powB + 1.0);
-
-      for (let d = 0; d < nc; d++) {
-        const diff = embeddingNew[i * nc + d] - embeddingTrain[j * nc + d];
-        forces[i * nc + d] += clip(gradCoeffAttr * diff);
-      }
-
-      epochOfNextSample[edgeIdx] += epochsPerSample[edgeIdx];
-
-      // Repulsion: push the new point away from random training points.
-      for (let s = 0; s < negativeSampleRate; s++) {
-        const kk = Math.floor(rng() * nTrain);
-
-        let negDistSq = 0;
-        for (let d = 0; d < nc; d++) {
-          const diff = embeddingNew[i * nc + d] - embeddingTrain[kk * nc + d];
-          negDistSq += diff * diff;
-        }
-        negDistSq = Math.max(negDistSq, 1e-6);
-
-        const negPowB = Math.pow(negDistSq, b);
-        const gradCoeffRep =
-          (2.0 * gamma * b) / ((0.001 + negDistSq) * (a * negPowB + 1.0));
-
-        for (let d = 0; d < nc; d++) {
-          const diff = embeddingNew[i * nc + d] - embeddingTrain[kk * nc + d];
-          forces[i * nc + d] += clip(gradCoeffRep * diff);
-        }
-      }
-    }
-
-    for (let idx = 0; idx < forces.length; idx++) {
-      embeddingNew[idx] += alpha * forces[idx];
-    }
-  }
-
+  void nNew;
+  optimizeLayout(
+    embeddingNew, embeddingTrain, graph.rows, graph.cols, epochsPerSample,
+    nTrain, nComponents, nEpochs, params, false, onProgress, rng
+  );
   return embeddingNew;
 }

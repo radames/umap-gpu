@@ -5,18 +5,30 @@ import shaderCode from './shaders/sgd.wgsl?raw';
 import applyForcesShaderCode from './shaders/apply-forces.wgsl?raw';
 import { getGPUDevice } from './device.js';
 
+import { alphaSchedule } from '../fallback/cpu-sgd.js';
+
 export interface SGDParams {
   a: number;
   b: number;
+  /** Repulsion weight (umap-learn `repulsion_strength`). */
   gamma: number;
+  /** Negative samples per positive sample (umap-learn `negative_sample_rate`). */
   negativeSampleRate: number;
+  /** Initial learning rate (umap-learn `learning_rate`). Default 1. */
+  learningRate?: number;
 }
 
 /**
  * GPU-accelerated SGD optimizer for UMAP embedding.
  *
+ * Uses umap-learn's sampling schedule (epochs_per_sample,
+ * epoch_of_next_negative_sample), learning-rate schedule, gradients and
+ * clipping. Unlike umap-learn, which updates positions sequentially edge by
+ * edge, all steps of an epoch are computed from the positions at the start of
+ * the epoch and then summed (a Jacobi-style update).
+ *
  * Uses a two-pass design per epoch to eliminate write-write races on shared
- * vertex positions (Bug 2 fix):
+ * vertex positions:
  *   Pass 1 (sgd.wgsl):           Each thread accumulates its attraction and
  *                                  repulsion gradients into an atomic<i32>
  *                                  forces buffer — no direct embedding writes.
@@ -71,7 +83,7 @@ export class GPUSgd {
     embedding: Float32Array,
     head: Uint32Array,
     tail: Uint32Array,
-    epochsPerSample: Float32Array,
+    epochsPerSample: ArrayLike<number>,
     nVertices: number,
     nComponents: number,
     nEpochs: number,
@@ -90,13 +102,15 @@ export class GPUSgd {
     );
     const headBuf = this.makeBuffer(head, GPUBufferUsage.STORAGE);
     const tailBuf = this.makeBuffer(tail, GPUBufferUsage.STORAGE);
-    const epsBuf = this.makeBuffer(epochsPerSample, GPUBufferUsage.STORAGE);
+    const eps32 = Float32Array.from(epochsPerSample);
+    const epsBuf = this.makeBuffer(eps32, GPUBufferUsage.STORAGE);
 
-    // Bug 4 fix: initialize epoch_of_next_sample to epochsPerSample (not 0).
-    // The Python reference sets epoch_of_next_sample = epochs_per_sample.copy(),
-    // so no edge fires in epoch 0 — they each wait at least one sampling period.
-    const epochNext = new Float32Array(epochsPerSample);
-    const epochNextBuf = this.makeBuffer(epochNext, GPUBufferUsage.STORAGE);
+    // umap-learn: epoch_of_next_sample = epochs_per_sample.copy() and
+    // epoch_of_next_negative_sample = epochs_per_sample / negative_sample_rate.
+    const epochNextBuf = this.makeBuffer(eps32, GPUBufferUsage.STORAGE);
+    const epochNextNeg = eps32.map((v) => v / params.negativeSampleRate);
+    const epochNextNegBuf = this.makeBuffer(epochNextNeg, GPUBufferUsage.STORAGE);
+    const alphas = alphaSchedule(params.learningRate ?? 1.0, nEpochs);
 
     const seeds = new Uint32Array(nEdges);
     for (let i = 0; i < nEdges; i++) {
@@ -114,9 +128,9 @@ export class GPUSgd {
     new Int32Array(forcesBuf.getMappedRange()).fill(0);
     forcesBuf.unmap();
 
-    // SGD params uniform buffer: 5×u32 + 4×f32 + 1×u32 = 40 bytes
+    // SGD params uniform buffer: 4×u32 + 4×f32 = 32 bytes
     const sgdParamsBuf = device.createBuffer({
-      size: 40,
+      size: 32,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -143,6 +157,7 @@ export class GPUSgd {
         { binding: 5, resource: { buffer: sgdParamsBuf } },
         { binding: 6, resource: { buffer: seedsBuf } },
         { binding: 7, resource: { buffer: forcesBuf } },
+        { binding: 8, resource: { buffer: epochNextNegBuf } },
       ],
     });
 
@@ -157,22 +172,20 @@ export class GPUSgd {
 
     // Run epochs
     for (let epoch = 0; epoch < nEpochs; epoch++) {
-      const alpha = 1.0 - epoch / nEpochs;
+      const alpha = alphas[epoch];
 
       // Write SGD params uniform
-      const sgdParamsData = new ArrayBuffer(40);
+      const sgdParamsData = new ArrayBuffer(32);
       const u32View = new Uint32Array(sgdParamsData);
       const f32View = new Float32Array(sgdParamsData);
       u32View[0] = nEdges;
       u32View[1] = nVertices;
       u32View[2] = nComponents;
       u32View[3] = epoch;
-      u32View[4] = nEpochs;
-      f32View[5] = alpha;
-      f32View[6] = params.a;
-      f32View[7] = params.b;
-      f32View[8] = params.gamma;
-      u32View[9] = params.negativeSampleRate;
+      f32View[4] = params.a;
+      f32View[5] = params.b;
+      f32View[6] = params.gamma;
+      f32View[7] = params.negativeSampleRate;
       device.queue.writeBuffer(sgdParamsBuf, 0, sgdParamsData);
 
       // Write apply-forces params uniform
@@ -227,6 +240,7 @@ export class GPUSgd {
     tailBuf.destroy();
     epsBuf.destroy();
     epochNextBuf.destroy();
+    epochNextNegBuf.destroy();
     seedsBuf.destroy();
     forcesBuf.destroy();
     sgdParamsBuf.destroy();

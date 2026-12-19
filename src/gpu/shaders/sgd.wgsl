@@ -1,7 +1,14 @@
 // UMAP SGD compute shader — processes one graph edge per GPU thread.
-// Computes attraction and repulsion forces and accumulates them atomically
-// into a forces buffer. A separate apply-forces pass then updates embeddings,
-// eliminating write-write races on shared vertex positions.
+//
+// Follows umap-learn's default ("compatibility") epoch: an edge fires when
+// epoch_of_next_sample <= epoch; it then gets one attractive step on both
+// endpoints and int((epoch - epoch_of_next_negative_sample) /
+// epochs_per_negative_sample) repulsive steps on its head. Instead of
+// updating the embedding in place (sequential, as in umap-learn), every step
+// is computed from the positions at the start of the epoch and accumulated
+// atomically into a forces buffer; the apply-forces pass then adds
+// alpha * force to the embedding. This avoids write-write races between
+// threads.
 
 @group(0) @binding(0) var<storage, read>       epochs_per_sample : array<f32>;
 @group(0) @binding(1) var<storage, read>       head              : array<u32>;  // edge source
@@ -11,6 +18,7 @@
 @group(0) @binding(5) var<uniform>             params            : Params;
 @group(0) @binding(6) var<storage, read>       rng_seeds         : array<u32>;  // per-edge seed
 @group(0) @binding(7) var<storage, read_write> forces            : array<atomic<i32>>;  // [n * nComponents]
+@group(0) @binding(8) var<storage, read_write> epoch_of_next_negative_sample : array<f32>;
 
 // Scale factor for quantizing f32 gradients into i32 for atomic accumulation.
 // Gradients are clipped to [-4, 4], so one contribution is at most 16384 and a
@@ -24,16 +32,14 @@ struct Params {
   n_vertices     : u32,
   n_components   : u32,
   current_epoch  : u32,
-  n_epochs       : u32,
-  alpha          : f32,   // learning rate (applied by apply-forces pass)
   a              : f32,
   b              : f32,
   gamma          : f32,   // repulsion strength
-  negative_sample_rate : u32,
+  negative_sample_rate : f32,
 }
 
-fn clip(v: f32, lo: f32, hi: f32) -> f32 {
-  return max(lo, min(hi, v));
+fn clip(v: f32) -> f32 {
+  return max(-4.0, min(4.0, v));
 }
 
 // Simple xorshift RNG per thread
@@ -50,42 +56,49 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let edge_idx = gid.x;
   if (edge_idx >= params.n_edges) { return; }
 
-  // Only process this edge if its epoch has come
-  if (epoch_of_next_sample[edge_idx] > f32(params.current_epoch)) { return; }
+  let eps = epochs_per_sample[edge_idx];
+  let epoch = f32(params.current_epoch);
+  // Edges without weight (eps <= 0) never fire.
+  if (eps <= 0.0 || epoch_of_next_sample[edge_idx] > epoch) { return; }
 
   let i = head[edge_idx];
   let j = tail[edge_idx];
   let nc = params.n_components;
 
-  // --- Attraction ---
+  // --- Attraction (both endpoints: umap-learn's move_other=True) ---
   var dist_sq : f32 = 0.0;
   for (var d = 0u; d < nc; d++) {
     let diff = embedding[i * nc + d] - embedding[j * nc + d];
     dist_sq += diff * diff;
   }
-  dist_sq = max(dist_sq, 1e-6);  // floor distance, matching the reference
 
-  let pow_b = pow(dist_sq, params.b);
-  let grad_coeff_attr =
-    -2.0 * params.a * params.b * (pow_b / dist_sq) / (params.a * pow_b + 1.0);
+  var grad_coeff_attr : f32 = 0.0;
+  if (dist_sq > 0.0) {
+    grad_coeff_attr = -2.0 * params.a * params.b * pow(dist_sq, params.b - 1.0)
+                      / (params.a * pow(dist_sq, params.b) + 1.0);
+  }
 
   for (var d = 0u; d < nc; d++) {
     let diff = embedding[i * nc + d] - embedding[j * nc + d];
-    let grad = clip(grad_coeff_attr * diff, -4.0, 4.0);
-    // Accumulate atomically to avoid write-write races across threads.
+    let grad = clip(grad_coeff_attr * diff);
     atomicAdd(&forces[i * nc + d],  i32(grad * FORCE_SCALE));
     atomicAdd(&forces[j * nc + d], -i32(grad * FORCE_SCALE));
   }
 
-  epoch_of_next_sample[edge_idx] += epochs_per_sample[edge_idx];
+  epoch_of_next_sample[edge_idx] += eps;
 
   // --- Repulsion (negative samples) ---
-  // A fixed number of negative samples per active edge, matching the reference
-  // (n_neg = negative_sample_rate for every edge processed this epoch).
+  if (params.negative_sample_rate <= 0.0) { return; }
+  let eps_neg = eps / params.negative_sample_rate;
+  let next_neg = epoch_of_next_negative_sample[edge_idx];
+  let n_neg_f = max(0.0, trunc((epoch - next_neg) / eps_neg));
+  let n_neg = u32(n_neg_f);
+  epoch_of_next_negative_sample[edge_idx] = next_neg + n_neg_f * eps_neg;
+
   // 2654435761u is the 32-bit golden-ratio hash constant (0x9E3779B1).
   var rng = xorshift(rng_seeds[edge_idx] + params.current_epoch * 2654435761u);
 
-  for (var s = 0u; s < params.negative_sample_rate; s++) {
+  for (var s = 0u; s < n_neg; s++) {
     rng = xorshift(rng);
     let k = rng % params.n_vertices;
 
@@ -94,14 +107,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let diff = embedding[i * nc + d] - embedding[k * nc + d];
       neg_dist_sq += diff * diff;
     }
-    neg_dist_sq = max(neg_dist_sq, 1e-6);
+    // Zero distance (including k == i): no update, as in umap-learn.
+    if (neg_dist_sq <= 0.0) { continue; }
 
     let grad_coeff_rep = 2.0 * params.gamma * params.b
                          / ((0.001 + neg_dist_sq) * (params.a * pow(neg_dist_sq, params.b) + 1.0));
+    if (grad_coeff_rep <= 0.0) { continue; }
 
     for (var d = 0u; d < nc; d++) {
       let diff = embedding[i * nc + d] - embedding[k * nc + d];
-      let grad = clip(grad_coeff_rep * diff, -4.0, 4.0);
+      let grad = clip(grad_coeff_rep * diff);
       atomicAdd(&forces[i * nc + d], i32(grad * FORCE_SCALE));
     }
   }

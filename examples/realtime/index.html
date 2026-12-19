@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>umap-gpu — real-time demo</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: system-ui, sans-serif;
+        font-size: 14px;
+      }
+      body {
+        margin: 0;
+        display: grid;
+        grid-template-columns: 280px 1fr;
+        height: 100vh;
+      }
+      aside {
+        padding: 16px;
+        border-right: 1px solid #8884;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        overflow: auto;
+      }
+      h1 {
+        font-size: 16px;
+        margin: 0;
+      }
+      label {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 4px 8px;
+      }
+      label input[type='range'],
+      label select {
+        grid-column: 1 / -1;
+        width: 100%;
+      }
+      output {
+        font-variant-numeric: tabular-nums;
+      }
+      #status {
+        font: 12px ui-monospace, monospace;
+        white-space: pre-line;
+        line-height: 1.6;
+      }
+      #error {
+        color: #d33;
+        white-space: pre-line;
+      }
+      main {
+        position: relative;
+        min-width: 0;
+      }
+      canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+      button {
+        padding: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <aside>
+      <h1>umap-gpu real-time demo</h1>
+      <label>nNeighbors <output id="nNeighbors-out"></output>
+        <input id="nNeighbors" type="range" min="2" max="50" step="1" value="15" />
+      </label>
+      <label>minDist <output id="minDist-out"></output>
+        <input id="minDist" type="range" min="0" max="1" step="0.01" value="0.1" />
+      </label>
+      <label>repulsionStrength <output id="repulsionStrength-out"></output>
+        <input id="repulsionStrength" type="range" min="0.1" max="5" step="0.1" value="1" />
+      </label>
+      <label>epochs per frame <output id="epochsPerFrame-out"></output>
+        <input id="epochsPerFrame" type="range" min="1" max="50" step="1" value="5" />
+      </label>
+      <label>backend
+        <select id="backend">
+          <option value="auto" selected>auto</option>
+          <option value="gpu">gpu</option>
+          <option value="cpu">cpu</option>
+        </select>
+      </label>
+      <label>points
+        <select id="points">
+          <option value="500">500</option>
+          <option value="2000" selected>2,000</option>
+          <option value="5000">5,000</option>
+          <option value="10000">10,000</option>
+        </select>
+      </label>
+      <button id="restart">Re-initialize (spectral)</button>
+      <div id="status">loading…</div>
+      <div id="error"></div>
+    </aside>
+    <main><canvas id="plot"></canvas></main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

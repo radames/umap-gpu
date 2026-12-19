@@ -355,8 +355,8 @@ describe('input validation', () => {
       await umap.fit(makeVectors(10, 4));
       const before = umap.embedding;
 
-      // Make the layout stage (graph + init + SGD) fail on the next fit().
-      vi.spyOn(umap as unknown as { _layout: () => Promise<Float32Array> }, '_layout')
+      // Make the layout stage (pruning + init + SGD start) fail on the next fit().
+      vi.spyOn(umap as unknown as { _startLayout: () => Promise<unknown> }, '_startLayout')
         .mockRejectedValueOnce(new Error('boom'));
       await expect(umap.fit(makeVectors(6, 3))).rejects.toThrow('boom');
 

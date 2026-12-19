@@ -62,6 +62,28 @@ const projected = await umap.transform(newVectors);
 umap.dispose();
 ```
 
+## Real-time layouts
+
+For small datasets you can animate the layout as it optimizes and re-lay it out instantly when a parameter changes. The model caches its k-NN search, fuzzy graph and layout, and `setParams()` recomputes only what depends on the change:
+
+```ts
+const umap = new UMAP({ nNeighbors: 15, maxNeighbors: 50 }); // k-NN searched once, for up to 50 neighbors
+await umap.initializeFit(vectors);  // k-NN + graph + initial positions, no epochs yet
+
+async function frame() {
+  if (!umap.isFinished) {
+    await umap.step(5);              // advance 5 epochs
+    draw(await umap.getEmbedding()); // read positions back (a GPU readback on the GPU path)
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+slider.oninput = () => umap.setParams({ minDist: +slider.value }); // re-layout from the current positions
+```
+
+`fit()` / `fit_transform()` accept `{ onProgress, signal }`: aborting the signal rejects and keeps the previous model; a progress callback returning `false` stops early and keeps the partial result. `init` (`'spectral'`, `'random'` or your own positions) and `backend` (`'auto'`, `'gpu'`, `'cpu'`) are options too. Try it with `npm run dev`, which serves the demo in `examples/realtime/`.
+
 ## Input formats
 
 `fit()`, `transform()` and `fit_transform()` accept any of:
@@ -80,6 +102,7 @@ Input is validated before any work starts: empty input, rows of different length
 const umap = new UMAP({
   nComponents: 2,      // output dimensions          (default: 2)
   nNeighbors:  15,     // neighborhood size, counting the point itself (default: 15)
+  maxNeighbors: 50,    // neighbors the k-NN search computes, for setParams() (default: nNeighbors)
   nEpochs:     500,    // SGD iterations             (default: auto — 500 for <=10k points, 200 otherwise)
   minDist:     0.1,    // min distance in embedding  (default: 0.1)
   spread:      1.0,    // scale of the embedding     (default: 1.0)
@@ -88,6 +111,8 @@ const umap = new UMAP({
   negativeSampleRate: 5,    // negative samples per positive sample (default: 5)
   localConnectivity:  1.0,  // neighbors assumed fully connected (default: 1.0)
   setOpMixRatio:      1.0,  // 1 = fuzzy union, 0 = fuzzy intersection (default: 1.0)
+  init:        'spectral', // 'spectral' | 'random' | Float32Array of positions (default: 'spectral')
+  backend:     'auto', // 'auto' (GPU from 512 points) | 'gpu' | 'cpu' (default: 'auto')
   seed:        42,     // RNG seed for reproducibility (default: none → Math.random)
   debug:       false,  // console.time() per pipeline stage (default: false)
   hnsw: {
@@ -106,7 +131,11 @@ const embedding = await fit(vectors, { nNeighbors: 15, minDist: 0.05 });
 ```ts
 import { isWebGPUAvailable } from 'umap-gpu';
 
-console.log(isWebGPUAvailable()); // true → GPU path, false → CPU fallback
+console.log(isWebGPUAvailable()); // true → GPU path available, false → CPU fallback
+
+const umap = new UMAP();
+await umap.fit(vectors);
+console.log(umap.activeBackend);   // 'gpu' | 'cpu': what actually ran
 ```
 
 ## Browser support
@@ -122,6 +151,8 @@ console.log(isWebGPUAvailable()); // true → GPU path, false → CPU fallback
 ```bash
 npm test        # Vitest unit tests
 npm run build   # TypeScript → dist/
+npm run dev     # real-time demo (examples/realtime/)
+npm run bench:realtime  # CPU vs GPU timings at small n
 ```
 
 ## License

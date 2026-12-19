@@ -31,7 +31,7 @@ The k-NN graph is built with **hnswlib-wasm**, which requires WebAssembly suppor
 ## Checking at Runtime
 
 ```ts
-import { isWebGPUAvailable } from 'umap-gpu';
+import { isWebGPUAvailable } from '@radames/umap-gpu';
 
 if (isWebGPUAvailable()) {
   console.log('WebGPU available — using GPU path');

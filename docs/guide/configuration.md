@@ -241,7 +241,7 @@ cached k-NN; a larger `nNeighbors` or new `hnsw` options search again. See
 ## Example: Full Configuration
 
 ```ts
-import { UMAP } from 'umap-gpu';
+import { UMAP } from '@radames/umap-gpu';
 
 const umap = new UMAP({
   nComponents:  2,     // 2D output
@@ -257,6 +257,6 @@ const umap = new UMAP({
 });
 
 // Functional API accepts the same options:
-import { fit } from 'umap-gpu';
+import { fit } from '@radames/umap-gpu';
 const embedding = await fit(vectors, { nNeighbors: 20, minDist: 0.05 });
 ```

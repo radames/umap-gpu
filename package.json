@@ -1,6 +1,6 @@
 {
-  "name": "umap-gpu",
-  "version": "0.1.1",
+  "name": "@radames/umap-gpu",
+  "version": "0.0.0",
   "description": "UMAP with HNSW kNN and WebGPU-accelerated SGD",
   "type": "module",
   "main": "dist/index.js",
@@ -30,12 +30,9 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/Achuttarsing/umap-gpu"
+    "url": "git+https://github.com/radames/umap-gpu.git"
   },
-  "bugs": {
-    "url": "https://github.com/Achuttarsing/umap-gpu/issues"
-  },
-  "homepage": "https://achuttarsing.github.io/umap-gpu",
+  "homepage": "https://github.com/radames/umap-gpu#readme",
   "scripts": {
     "build": "vite build && tsc",
     "dev": "vite",
@@ -60,5 +57,8 @@
     "vitest": "^4.0.18",
     "webgpu": "^0.3.8"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  }
 }

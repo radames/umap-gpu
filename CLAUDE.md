@@ -47,4 +47,7 @@ gh release create vX.Y.Z --target main --title vX.Y.Z --notes "..."
 
 ## Build output
 
-`npm run build` runs `vite build` (bundles `src/index.ts` → `dist/index.js`, externalizing `hnswlib-wasm`) then `tsc` (emits `.d.ts` declarations). API Extractor rolls up the declarations into `dist/umap-gpu.d.ts` during docs generation.
+`npm run build` runs `vite build` (bundles `src/index.ts` → `dist/index.js`, externalizing `hnswlib-wasm`) then `tsc` (emits per-file `.d.ts` declarations). The published `types` entry is `dist/index.d.ts`, which `tsc` emits. API Extractor's rollup `dist/umap-gpu.d.ts` is docs-only: `docs:generate` produces it and the docs workflow copies it to `api.txt`. Nothing in the package points at it.
+
+- Relative imports in `src/` (outside `__tests__`) use `.js` extensions (`'./umap.js'`) so the emitted declarations resolve under `moduleResolution: node16`/`nodenext` in consumer projects.
+- `stripInternal` is on: mark exported helpers whose signatures use WebGPU types (e.g. `getGPUDevice`) `@internal`, so the published declarations don't require `@webgpu/types`.

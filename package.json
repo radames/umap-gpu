@@ -4,12 +4,12 @@
   "description": "UMAP with HNSW kNN and WebGPU-accelerated SGD",
   "type": "module",
   "main": "dist/index.js",
-  "types": "dist/umap-gpu.d.ts",
+  "types": "dist/index.d.ts",
   "sideEffects": false,
   "exports": {
     ".": {
       "import": {
-        "types": "./dist/umap-gpu.d.ts",
+        "types": "./dist/index.d.ts",
         "default": "./dist/index.js"
       }
     }
@@ -41,7 +41,7 @@
     "dev": "vite",
     "test": "vitest run",
     "bench": "npx vitest run --config vitest.bench.config.ts",
-    "prepublishOnly": "bun test && bun run build",
+    "prepublishOnly": "npm test && npm run build",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
     "docs:generate": "bun run build && bunx api-extractor run && bun run docs:build"

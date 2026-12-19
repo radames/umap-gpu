@@ -6,6 +6,7 @@
     "lib": ["ES2022", "DOM"],
     "declaration": true,
     "emitDeclarationOnly": true,
+    "stripInternal": true,
     "outDir": "dist",
     "rootDir": "src",
     "strict": true,

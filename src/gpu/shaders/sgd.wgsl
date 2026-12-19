@@ -13,9 +13,11 @@
 @group(0) @binding(7) var<storage, read_write> forces            : array<atomic<i32>>;  // [n * nComponents]
 
 // Scale factor for quantizing f32 gradients into i32 for atomic accumulation.
-// Gradients are clipped to [-4, 4]. With up to ~1000 edges sharing a vertex
-// the max accumulated magnitude is ~4000, well within i32 range at this scale.
-const FORCE_SCALE : f32 = 65536.0;
+// Gradients are clipped to [-4, 4], so one contribution is at most 16384 and a
+// single coordinate can absorb ~131k contributions per epoch before the i32
+// accumulator overflows (a hub vertex with very high in-degree is the risk).
+// The quantization step is 1/4096 ≈ 2.4e-4.
+const FORCE_SCALE : f32 = 4096.0;
 
 struct Params {
   n_edges        : u32,

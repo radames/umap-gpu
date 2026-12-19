@@ -24,7 +24,7 @@ interface UMAPOptions {
 - **Type**: `number`
 - **Default**: `2`
 
-The number of dimensions in the output embedding. Use `2` for 2D scatter plots, `3` for 3D visualization.
+The number of dimensions in the output embedding. Use `2` for 2D scatter plots, `3` for 3D visualization. Must be a positive integer.
 
 ### `nNeighbors`
 
@@ -33,14 +33,14 @@ The number of dimensions in the output embedding. Use `2` for 2D scatter plots, 
 
 The number of nearest neighbors used when constructing the fuzzy topological representation. Higher values produce a more global view of the data structure; lower values focus on local structure.
 
-Typical range: `5` – `50`.
+Typical range: `5` – `50`. Must be an integer `>= 2`. When the dataset has `n <= nNeighbors` points, `n - 1` neighbors are used instead.
 
 ### `nEpochs`
 
 - **Type**: `number`
 - **Default**: `500` for ≤ 10 000 points, `200` otherwise
 
-The number of SGD optimization iterations. More epochs generally give a higher-quality embedding at the cost of extra computation time.
+The number of SGD optimization iterations. More epochs generally give a higher-quality embedding at the cost of extra computation time. Must be a non-negative integer.
 
 ### `minDist`
 
@@ -49,14 +49,14 @@ The number of SGD optimization iterations. More epochs generally give a higher-q
 
 The minimum distance between points in the 2D embedding. Smaller values allow points to cluster more tightly; larger values push clusters apart and spread the embedding out more uniformly.
 
-Typical range: `0.0` – `0.99`.
+Typical range: `0.0` – `0.99`. Must satisfy `0 <= minDist <= spread`.
 
 ### `spread`
 
 - **Type**: `number`
 - **Default**: `1.0`
 
-The effective scale of the embedded points. Works in combination with `minDist` to control how tightly points are packed.
+The effective scale of the embedded points. Works in combination with `minDist` to control how tightly points are packed. Must be positive.
 
 ## HNSW Options
 

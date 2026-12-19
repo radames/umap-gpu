@@ -27,3 +27,5 @@ jobs:
 
       - name: Publish
         run: npm publish --access public
+        env:
+          UMAP_SKIP_GPU_TESTS: '1' # prepublishOnly runs the tests; see setup-webgpu.ts

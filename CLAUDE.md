@@ -19,8 +19,9 @@ npx vitest run src/__tests__/umap-output.test.ts
 # publishing). Do NOT run `npm publish` locally — auth is CI-only and it bypasses
 # the pipeline. Cut a release (the tag drives the version):
 gh release create vX.Y.Z --repo radames/umap-gpu --target main --title vX.Y.Z --notes "..."
-# See the publish-package-on-npm skill for the full procedure and gotchas
-# (notably: do NOT bump package.json to the tag, or `npm version` fails).
+# Do NOT bump package.json to the tag: it stays at 0.0.0, and `npm version <tag>`
+# in the workflow fails with "Version not changed" if they already match.
+# Then check: gh run list --repo radames/umap-gpu --workflow=publish.yml --limit 1
 ```
 
 ## Architecture

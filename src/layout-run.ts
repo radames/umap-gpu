@@ -133,8 +133,9 @@ export class LayoutRun {
 
   /**
    * Run up to `count` more epochs. On the CPU, `onEpoch` is called after each
-   * epoch and returning `false` stops early; the GPU path waits for the GPU
-   * once at the end of the call. Returns the number of epochs run.
+   * epoch and returning `false` stops early; the GPU path submits the epochs
+   * without waiting for them (see `GPUSgdRun.runEpochs`). Returns the number of
+   * epochs run.
    */
   async runEpochs(
     count: number,

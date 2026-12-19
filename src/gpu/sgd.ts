@@ -145,6 +145,8 @@ export class GPUSgd {
 export class GPUSgdRun {
   /** Number of epochs submitted and completed so far. */
   epoch = 0;
+  /** Epochs submitted since the last wait for the GPU. */
+  private unawaited = 0;
   private ended = false;
   private readonly buffers: GPUBuffer[] = [];
   private readonly embeddingBuf: GPUBuffer;
@@ -260,10 +262,12 @@ export class GPUSgdRun {
   }
 
   /**
-   * Submit up to `count` more epochs (never past `nEpochs`) and wait until the
-   * GPU has finished them. Waits once at the end, plus every
-   * `MAX_UNAWAITED_EPOCHS` epochs in between so long calls don't build an
-   * unbounded backlog. Returns the number of epochs run.
+   * Submit up to `count` more epochs (never past `nEpochs`). Does not wait for
+   * the GPU to finish them: `read()` does, and some browsers take ~100 ms to
+   * resolve `onSubmittedWorkDone` whatever the workload, which would cap a
+   * step-per-frame loop at a few frames per second. To keep the backlog
+   * bounded it waits once every `MAX_UNAWAITED_EPOCHS` submitted epochs,
+   * counted across calls. Returns the number of epochs submitted.
    */
   async runEpochs(count: number): Promise<number> {
     this.assertLive();
@@ -313,12 +317,11 @@ export class GPUSgdRun {
 
       device.queue.submit([encoder.finish()]);
 
-      const submitted = epoch + 1 - start;
-      if (epoch + 1 < end && submitted % MAX_UNAWAITED_EPOCHS === 0) {
+      if (++this.unawaited >= MAX_UNAWAITED_EPOCHS) {
+        this.unawaited = 0;
         await device.queue.onSubmittedWorkDone();
       }
     }
-    if (end > start) await device.queue.onSubmittedWorkDone();
     this.assertLive();
     this.epoch = end;
     return end - start;
@@ -343,6 +346,7 @@ export class GPUSgdRun {
     this.device.queue.submit([enc.finish()]);
 
     await readBuf.mapAsync(GPUMapMode.READ);
+    this.unawaited = 0; // the map resolves after everything submitted before it
     const result = new Float32Array(readBuf.getMappedRange().slice(0));
     readBuf.unmap();
     return result;

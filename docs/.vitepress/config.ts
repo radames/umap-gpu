@@ -23,8 +23,6 @@ export default defineConfig({
         ],
       },
     ],
-    socialLinks: [
-      { icon: 'github', link: 'https://github.com/radames/umap-gpu' },
-    ],
+    socialLinks: [{ icon: 'github', link: 'https://github.com/radames/umap-gpu' }],
   },
 });

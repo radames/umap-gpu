@@ -14,9 +14,9 @@
  */
 
 export interface FuzzyGraph {
-  rows: Uint32Array;     // source node indices
-  cols: Uint32Array;     // target node indices
-  vals: Float32Array;    // edge weights
+  rows: Uint32Array; // source node indices
+  cols: Uint32Array; // target node indices
+  vals: Float32Array; // edge weights
   nVertices: number;
 }
 
@@ -178,7 +178,8 @@ export function smoothKnnDist(
     }
 
     let sigma = mid;
-    const floor = MIN_K_DIST_SCALE * (rho > 0 ? (rowCount > 0 ? rowSum / rowCount : 0) : meanDistances);
+    const floor =
+      MIN_K_DIST_SCALE * (rho > 0 ? (rowCount > 0 ? rowSum / rowCount : 0) : meanDistances);
     if (sigma < floor) sigma = floor;
     sigmas[i] = sigma;
   }
@@ -233,7 +234,9 @@ export function computeMembershipStrengths(
 
 /** Remove zero-weight entries, keeping order. */
 function dropZeros(g: { rows: Uint32Array; cols: Uint32Array; vals: Float32Array }): {
-  rows: Uint32Array; cols: Uint32Array; vals: Float32Array;
+  rows: Uint32Array;
+  cols: Uint32Array;
+  vals: Float32Array;
 } {
   let m = 0;
   for (let e = 0; e < g.vals.length; e++) if (g.vals[e] !== 0) m++;
@@ -284,11 +287,15 @@ function fuzzySetOperation(
       let q = 0;
       let c: number;
       if (ca === cb) {
-        c = ca; p = P.data[a++]; q = T.data[b++];
+        c = ca;
+        p = P.data[a++];
+        q = T.data[b++];
       } else if (ca < cb) {
-        c = ca; p = P.data[a++];
+        c = ca;
+        p = P.data[a++];
       } else {
-        c = cb; q = T.data[b++];
+        c = cb;
+        q = T.data[b++];
       }
       const prod = f32(p * q);
       let val: number;
@@ -322,10 +329,7 @@ interface Csr {
 }
 
 /** COO → CSR with sorted column indices and duplicates summed (float32). */
-function toCsr(
-  coo: { rows: Uint32Array; cols: Uint32Array; vals: Float32Array },
-  n: number
-): Csr {
+function toCsr(coo: { rows: Uint32Array; cols: Uint32Array; vals: Float32Array }, n: number): Csr {
   const m = coo.rows.length;
   const counts = new Uint32Array(n + 1);
   for (let e = 0; e < m; e++) counts[coo.rows[e] + 1]++;

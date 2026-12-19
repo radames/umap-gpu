@@ -11,8 +11,16 @@ import {
 
 describe('computeFuzzySimplicialSet', () => {
   // Minimal 3-point dataset: self + 2 neighbors each (k = 3)
-  const indices = [[0, 1, 2], [1, 0, 2], [2, 1, 0]];
-  const distances = [[0, 0.5, 1.0], [0, 0.5, 0.8], [0, 0.8, 1.0]];
+  const indices = [
+    [0, 1, 2],
+    [1, 0, 2],
+    [2, 1, 0],
+  ];
+  const distances = [
+    [0, 0.5, 1.0],
+    [0, 0.5, 0.8],
+    [0, 0.8, 1.0],
+  ];
 
   it('returns the correct number of vertices', () => {
     const graph = computeFuzzySimplicialSet(indices, distances, 3);
@@ -56,8 +64,14 @@ describe('computeFuzzySimplicialSet', () => {
   });
 
   it('nearest neighbor (distance == rho) gets membership 1, so its union weight is 1', () => {
-    const idx2 = [[0, 1], [1, 0]];
-    const dist2 = [[0, 0.1], [0, 0.1]];
+    const idx2 = [
+      [0, 1],
+      [1, 0],
+    ];
+    const dist2 = [
+      [0, 0.1],
+      [0, 0.1],
+    ];
     const graph = computeFuzzySimplicialSet(idx2, dist2, 2);
     expect(graph.rows.length).toBe(2);
     for (const v of graph.vals) expect(v).toBe(1);
@@ -66,8 +80,16 @@ describe('computeFuzzySimplicialSet', () => {
   it('union P + Q - PQ, intersection PQ, and mixtures in between', () => {
     // 0 and 1 are mutual nearest neighbors; 2 has 1 as its 2nd neighbor but
     // is nobody else's neighbor, so the 2→1 edge is one-directional.
-    const idx = [[0, 1, 2], [1, 0, 2], [2, 0, 1]];
-    const dist = [[0, 1, 3], [0, 1, 2], [0, 3, 3.5]];
+    const idx = [
+      [0, 1, 2],
+      [1, 0, 2],
+      [2, 0, 1],
+    ];
+    const dist = [
+      [0, 1, 3],
+      [0, 1, 2],
+      [0, 3, 3.5],
+    ];
     const { sigmas, rhos } = smoothKnnDist(dist, 3);
     const directed = (i: number, j: number) => {
       const c = idx[i].indexOf(j);
@@ -76,7 +98,8 @@ describe('computeFuzzySimplicialSet', () => {
       return d <= 0 ? 1 : Math.exp(-d / sigmas[i]);
     };
     const weight = (g: ReturnType<typeof computeFuzzySimplicialSet>, i: number, j: number) => {
-      for (let e = 0; e < g.rows.length; e++) if (g.rows[e] === i && g.cols[e] === j) return g.vals[e];
+      for (let e = 0; e < g.rows.length; e++)
+        if (g.rows[e] === i && g.cols[e] === j) return g.vals[e];
       return 0;
     };
     const p = directed(1, 2);

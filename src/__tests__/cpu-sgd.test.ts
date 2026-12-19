@@ -62,7 +62,10 @@ describe('cpuSgd', () => {
 
     let changed = false;
     for (let i = 0; i < embedding.length; i++) {
-      if (Math.abs(embedding[i] - initial[i]) > 1e-6) { changed = true; break; }
+      if (Math.abs(embedding[i] - initial[i]) > 1e-6) {
+        changed = true;
+        break;
+      }
     }
     expect(changed).toBe(true);
   });
@@ -76,7 +79,7 @@ describe('cpuSgd', () => {
 
     expect(embedding[0]).toBeLessThan(5);
     expect(embedding[2]).toBeGreaterThan(-5);
-    expect(Math.abs(embedding[0] - 5)).toBeCloseTo(Math.abs(embedding[2] - (-5)), 5);
+    expect(Math.abs(embedding[0] - 5)).toBeCloseTo(Math.abs(embedding[2] - -5), 5);
   });
 
   it('no edge fires in epoch 0', () => {
@@ -99,16 +102,24 @@ describe('cpuSgd', () => {
     // Epoch 2: int((2 - 1) / 0.25) = 4 samples.
     const { rng, calls } = countingRng();
     const embedding = new Float32Array([5, 0, -5, 0]);
-    cpuSgd(embedding, singleEdge(), [1.0], 2, 2, 3, { ...params, negativeSampleRate: 4 },
-      undefined, rng);
+    cpuSgd(
+      embedding,
+      singleEdge(),
+      [1.0],
+      2,
+      2,
+      3,
+      { ...params, negativeSampleRate: 4 },
+      undefined,
+      rng
+    );
     expect(calls()).toBe(7);
   });
 
   it('a sparser edge gets proportionally fewer negative samples', () => {
     // period 2, rate 5 → epochs_per_negative_sample 0.4; fires at epochs 2, 4, ...
     const { rng, calls } = countingRng();
-    cpuSgd(new Float32Array([5, 0, -5, 0]), singleEdge(), [2.0], 2, 2, 11, params,
-      undefined, rng);
+    cpuSgd(new Float32Array([5, 0, -5, 0]), singleEdge(), [2.0], 2, 2, 11, params, undefined, rng);
     // 10 epochs' worth (epoch 10 is the last firing) at 5 per 2 epochs ≈ 25 -
     // the first 0.4 epoch, truncated per firing: 4 + 5 + 5 + 5 + 5 = 24.
     expect(calls()).toBe(24);
@@ -116,8 +127,10 @@ describe('cpuSgd', () => {
 
   it('calls onProgress once per epoch, after the epoch', () => {
     const seen: number[] = [];
-    cpuSgd(new Float32Array([5, 0, -5, 0]), singleEdge(), [1.0], 2, 2, 4, params,
-      (e, total) => { expect(total).toBe(4); seen.push(e); });
+    cpuSgd(new Float32Array([5, 0, -5, 0]), singleEdge(), [1.0], 2, 2, 4, params, (e, total) => {
+      expect(total).toBe(4);
+      seen.push(e);
+    });
     expect(seen).toEqual([0, 1, 2, 3]);
   });
 });

@@ -144,13 +144,13 @@ headless Chrome 159) on one Apple-silicon Mac, 16-dimensional clustered data,
 `nNeighbors = 15`:
 
 | Points | CPU, 5 epochs + readback | GPU, 5 epochs + readback | CPU, 500 epochs | GPU, 500 epochs |
-|---:|---:|---:|---:|---:|
-| 100 | 1.0 ms | 1.0 ms | 107 ms | 57 ms |
-| 250 | 2.9 ms | 0.9 ms | 283 ms | 57 ms |
-| 500 | 5.8 ms | 0.9 ms | 604 ms | 60 ms |
-| 1,000 | 11.9 ms | 1.0 ms | 1,179 ms | 64 ms |
-| 2,000 | 23.9 ms | 1.2 ms | 2,394 ms | 81 ms |
-| 4,000 | 49.0 ms | 1.6 ms | 5,004 ms | 122 ms |
+| -----: | -----------------------: | -----------------------: | --------------: | --------------: |
+|    100 |                   1.0 ms |                   1.0 ms |          107 ms |           57 ms |
+|    250 |                   2.9 ms |                   0.9 ms |          283 ms |           57 ms |
+|    500 |                   5.8 ms |                   0.9 ms |          604 ms |           60 ms |
+|  1,000 |                  11.9 ms |                   1.0 ms |        1,179 ms |           64 ms |
+|  2,000 |                  23.9 ms |                   1.2 ms |        2,394 ms |           81 ms |
+|  4,000 |                  49.0 ms |                   1.6 ms |        5,004 ms |          122 ms |
 
 (Chrome numbers; Node with the `webgpu` package was within about 10%.
 Starting a GPU run with the pipelines already compiled took under 8 ms, and
@@ -244,15 +244,15 @@ cached k-NN; a larger `nNeighbors` or new `hnsw` options search again. See
 import { UMAP } from '@radames/umap-gpu';
 
 const umap = new UMAP({
-  nComponents:  2,     // 2D output
-  nNeighbors:   20,    // wider neighborhood
-  nEpochs:      300,   // custom epoch count
-  minDist:      0.05,  // tighter clusters
-  spread:       1.0,
+  nComponents: 2, // 2D output
+  nNeighbors: 20, // wider neighborhood
+  nEpochs: 300, // custom epoch count
+  minDist: 0.05, // tighter clusters
+  spread: 1.0,
   hnsw: {
-    M:              16,
+    M: 16,
     efConstruction: 200,
-    efSearch:       50,
+    efSearch: 50,
   },
 });
 

@@ -6,8 +6,8 @@ import { computeEpochsPerSample, findAB } from '../umap';
 /** Bipartite graph: new point 0 → training point 0, new point 1 → training point 1 */
 function makeBipartiteGraph(): FuzzyGraph {
   return {
-    rows: new Uint32Array([0, 1]),   // new-point indices
-    cols: new Uint32Array([0, 1]),   // training-point indices
+    rows: new Uint32Array([0, 1]), // new-point indices
+    cols: new Uint32Array([0, 1]), // training-point indices
     vals: new Float32Array([1.0, 1.0]),
     nVertices: 2,
   };
@@ -17,14 +17,12 @@ const params = findAB(0.1, 1.0);
 
 describe('cpuSgdTransform', () => {
   it('returns a Float32Array of length nNew * nComponents', () => {
-    const embeddingNew = new Float32Array([5, 0, -5, 0]);   // 2 new pts × 2D
+    const embeddingNew = new Float32Array([5, 0, -5, 0]); // 2 new pts × 2D
     const embeddingTrain = new Float32Array([1, 0, -1, 0]); // 2 train pts × 2D
     const graph = makeBipartiteGraph();
     const eps = computeEpochsPerSample(graph.vals, 10);
 
-    const result = cpuSgdTransform(
-      embeddingNew, embeddingTrain, graph, eps, 2, 2, 2, 10, params
-    );
+    const result = cpuSgdTransform(embeddingNew, embeddingTrain, graph, eps, 2, 2, 2, 10, params);
 
     expect(result).toBeInstanceOf(Float32Array);
     expect(result.length).toBe(4); // 2 pts × 2 dims
@@ -70,11 +68,24 @@ describe('cpuSgdTransform', () => {
       return u;
     };
     const graph: FuzzyGraph = {
-      rows: new Uint32Array([0]), cols: new Uint32Array([2]),
-      vals: new Float32Array([1]), nVertices: 1,
+      rows: new Uint32Array([0]),
+      cols: new Uint32Array([2]),
+      vals: new Float32Array([1]),
+      nVertices: 1,
     };
-    cpuSgdTransform(new Float32Array([4, 4]), new Float32Array([0, 0, 1, 1, 2, 2]),
-      graph, [1], 1, 3, 2, 10, params, undefined, rng);
+    cpuSgdTransform(
+      new Float32Array([4, 4]),
+      new Float32Array([0, 0, 1, 1, 2, 2]),
+      graph,
+      [1],
+      1,
+      3,
+      2,
+      10,
+      params,
+      undefined,
+      rng
+    );
     expect(draws.length).toBeGreaterThan(0);
     for (const k of draws) expect(k).toBeLessThan(3);
   });
@@ -85,9 +96,7 @@ describe('cpuSgdTransform', () => {
     const graph = makeBipartiteGraph();
     const eps = computeEpochsPerSample(graph.vals, 30);
 
-    const result = cpuSgdTransform(
-      embeddingNew, embeddingTrain, graph, eps, 2, 2, 1, 30, params
-    );
+    const result = cpuSgdTransform(embeddingNew, embeddingTrain, graph, eps, 2, 2, 1, 30, params);
 
     expect(result).toBeInstanceOf(Float32Array);
     expect(result.length).toBe(2);

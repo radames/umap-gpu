@@ -44,12 +44,7 @@ export function spectralInit(
  * `noisy_scale_coords(max_coord=10, noise=1e-4)` followed by the per-axis
  * rescale to [0, 10] that umap-learn applies before optimizing.
  */
-function scaleToBox(
-  coords: Float64Array,
-  n: number,
-  dim: number,
-  rng: () => number
-): Float32Array {
+function scaleToBox(coords: Float64Array, n: number, dim: number, rng: () => number): Float32Array {
   const randn = gaussian(rng);
   let maxAbs = 0;
   for (let i = 0; i < coords.length; i++) maxAbs = Math.max(maxAbs, Math.abs(coords[i]));
@@ -374,7 +369,12 @@ function nonTrivialEigenvectors(
       for (let i = 0; i < n; i++) v[i] = vectors[i * n + c];
       return v;
     });
-    randomizeDegenerate(cols, order.map((c) => values[c]), k + 1, rng);
+    randomizeDegenerate(
+      cols,
+      order.map((c) => values[c]),
+      k + 1,
+      rng
+    );
     vecs = cols.slice(1, k + 1);
   } else {
     vecs = chebyshevSubspace(n, k, matvec, trivial, rng);
@@ -401,7 +401,7 @@ function randomizeDegenerate(
 ): void {
   const randn = gaussian(rng);
   const n = cols.length ? cols[0].length : 0;
-  for (let start = 0; start < Math.min(upTo, cols.length); ) {
+  for (let start = 0; start < Math.min(upTo, cols.length);) {
     let end = start + 1;
     const scale = Math.max(1, Math.abs(values[start]));
     while (end < cols.length && Math.abs(values[end] - values[start]) <= 1e-10 * scale) end++;

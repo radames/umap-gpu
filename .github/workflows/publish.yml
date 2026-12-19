@@ -8,7 +8,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     permissions:
-      id-token: write  # Required for OIDC / Trusted Publishing
+      id-token: write # Required for OIDC / Trusted Publishing
       contents: read
 
     steps:

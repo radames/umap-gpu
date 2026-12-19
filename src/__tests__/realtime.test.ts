@@ -163,7 +163,13 @@ describe('stage cache and setParams()', () => {
   });
 
   it('graph params rebuild the graph but not the k-NN', async () => {
-    const umap = new UMAP({ seed: 5, nNeighbors: 10, maxNeighbors: 20, nEpochs: 30, backend: 'cpu' });
+    const umap = new UMAP({
+      seed: 5,
+      nNeighbors: 10,
+      maxNeighbors: 20,
+      nEpochs: 30,
+      backend: 'cpu',
+    });
     await umap.fit(data);
     expect(knnMock).toHaveBeenCalledTimes(1);
     expect(knnMock.mock.calls[0][1]).toBe(20);
@@ -244,7 +250,11 @@ describe('stage cache and setParams()', () => {
     await stepToEnd(umap, 13);
 
     const fresh = await new UMAP({
-      seed: 42, nNeighbors: 10, minDist: 0.3, nEpochs: 80, backend: 'cpu',
+      seed: 42,
+      nNeighbors: 10,
+      minDist: 0.3,
+      nEpochs: 80,
+      backend: 'cpu',
     }).fit_transform(data);
     expect(arr(umap.embedding)).toEqual(arr(fresh));
   });
@@ -314,13 +324,16 @@ describe('cancellation', () => {
 
     const controller = new AbortController();
     const seen: number[] = [];
-    const run = umap.fit(data.map((r) => r.map((v) => v * 2)), {
-      signal: controller.signal,
-      onProgress: (epoch) => {
-        seen.push(epoch);
-        if (epoch === 9) controller.abort();
-      },
-    });
+    const run = umap.fit(
+      data.map((r) => r.map((v) => v * 2)),
+      {
+        signal: controller.signal,
+        onProgress: (epoch) => {
+          seen.push(epoch);
+          if (epoch === 9) controller.abort();
+        },
+      }
+    );
     await expect(run).rejects.toMatchObject({ name: 'AbortError' });
     expect(seen.at(-1)).toBe(9);
 
@@ -391,7 +404,11 @@ describe('init option', () => {
     expect(arr(stepped.embedding)).toEqual(rescaled(given, 2));
     await stepToEnd(stepped, 30);
     const fitted = await new UMAP({
-      init: given, seed: 1, nNeighbors: 10, nEpochs: 30, backend: 'cpu',
+      init: given,
+      seed: 1,
+      nNeighbors: 10,
+      nEpochs: 30,
+      backend: 'cpu',
     }).fit_transform(data);
     expect(arr(stepped.embedding)).toEqual(arr(fitted));
   });
@@ -425,7 +442,9 @@ describe('init option', () => {
   it('validates the init value and shape', async () => {
     expect(() => new UMAP({ init: 'pca' as never })).toThrow(/init must be/);
     expect(() => new UMAP({ init: [1, 2] as never })).toThrow(/init must be/);
-    expect(() => new UMAP({ init: Float32Array.of(1, NaN) })).toThrow(/non-finite value at index 1/);
+    expect(() => new UMAP({ init: Float32Array.of(1, NaN) })).toThrow(
+      /non-finite value at index 1/
+    );
     expect(() => new UMAP({ init: Float32Array.of(1, Infinity) })).toThrow(/non-finite/);
 
     const wrong = new UMAP({ init: new Float32Array(n * 3), nNeighbors: 10, backend: 'cpu' });

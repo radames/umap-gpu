@@ -47,8 +47,7 @@ import { exactKnn, knnPreservation, rowsOf, trustworthiness } from './test-helpe
 
 // ─── WebGPU availability ──────────────────────────────────────────────────────
 
-const webGPUAvailable: boolean =
-  (globalThis as Record<string, unknown>).__webGPUAvailable === true;
+const webGPUAvailable: boolean = (globalThis as Record<string, unknown>).__webGPUAvailable === true;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -65,15 +64,11 @@ function makeTwoClusters(
   const labels: number[] = [];
 
   for (let i = 0; i < nPerCluster; i++) {
-    vectors.push(
-      Array.from({ length: dim }, (_, d) => Math.sin(i * 1.1 + d * 0.7) * 0.4)
-    );
+    vectors.push(Array.from({ length: dim }, (_, d) => Math.sin(i * 1.1 + d * 0.7) * 0.4));
     labels.push(0);
   }
   for (let i = 0; i < nPerCluster; i++) {
-    vectors.push(
-      Array.from({ length: dim }, (_, d) => center + Math.sin(i * 1.1 + d * 0.7) * 0.4)
-    );
+    vectors.push(Array.from({ length: dim }, (_, d) => center + Math.sin(i * 1.1 + d * 0.7) * 0.4));
     labels.push(1);
   }
 
@@ -111,7 +106,9 @@ function spearmanCorrelation(a: number[], b: number[]): number {
   const ra = fractionalRanks(a);
   const rb = fractionalRanks(b);
   const mean = (n + 1) / 2;
-  let num = 0, ssA = 0, ssB = 0;
+  let num = 0,
+    ssA = 0,
+    ssB = 0;
   for (let i = 0; i < n; i++) {
     const da = ra[i] - mean;
     const db = rb[i] - mean;
@@ -126,7 +123,7 @@ function spearmanCorrelation(a: number[], b: number[]): number {
 function fractionalRanks(arr: number[]): number[] {
   const sorted = arr.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v);
   const r = new Array<number>(arr.length);
-  for (let pos = 0; pos < sorted.length; ) {
+  for (let pos = 0; pos < sorted.length;) {
     let end = pos;
     while (end < sorted.length && sorted[end].v === sorted[pos].v) end++;
     const avgRank = (pos + end + 1) / 2; // 1-indexed average rank for the tie group
@@ -140,12 +137,7 @@ function fractionalRanks(arr: number[]): number[] {
  * k-NN recall: fraction of point i's top-k neighbors in `embA` that also
  * appear in its top-k neighbors in `embB`, averaged over all points.
  */
-function knnRecall(
-  embA: Float32Array,
-  embB: Float32Array,
-  n: number,
-  k: number
-): number {
+function knnRecall(embA: Float32Array, embB: Float32Array, n: number, k: number): number {
   let totalRecall = 0;
   for (let i = 0; i < n; i++) {
     const aDists: Array<{ idx: number; d: number }> = [];
@@ -212,7 +204,7 @@ describe.skipIf(!webGPUAvailable)('WebGPU vs CPU structural equivalence', () => 
     const sharedInitial = new Float32Array(n * 2);
     for (let i = 0; i < n; i++) {
       const cx = labels[i] === 0 ? -4.0 : 4.0;
-      sharedInitial[i * 2]     = cx + Math.sin(i * 0.9) * 0.5;
+      sharedInitial[i * 2] = cx + Math.sin(i * 0.9) * 0.5;
       sharedInitial[i * 2 + 1] = Math.cos(i * 1.3) * 0.5;
     }
 
@@ -227,8 +219,17 @@ describe.skipIf(!webGPUAvailable)('WebGPU vs CPU structural equivalence', () => 
     // ── CPU path ─────────────────────────────────────────────────────────────
     // cpuSgd mutates the embedding in-place; give it its own copy.
     cpuEmbedding = sharedInitial.slice();
-    cpuSgd(cpuEmbedding, graph, epochsPerSample, n, 2, N_EPOCHS, UMAP_PARAMS,
-      undefined, makeRng(SEED));
+    cpuSgd(
+      cpuEmbedding,
+      graph,
+      epochsPerSample,
+      n,
+      2,
+      N_EPOCHS,
+      UMAP_PARAMS,
+      undefined,
+      makeRng(SEED)
+    );
 
     // ── GPU path ─────────────────────────────────────────────────────────────
     // gpuSgd.optimize() returns a new Float32Array; pass a fresh copy of the
@@ -242,7 +243,7 @@ describe.skipIf(!webGPUAvailable)('WebGPU vs CPU structural equivalence', () => 
         new Uint32Array(graph.cols),
         epochsPerSample,
         n,
-        2,       // nComponents
+        2, // nComponents
         N_EPOCHS,
         UMAP_PARAMS,
         undefined,
@@ -278,11 +279,14 @@ describe.skipIf(!webGPUAvailable)('WebGPU vs CPU structural equivalence', () => 
         t[0] += emb[i * 2];
         t[1] += emb[i * 2 + 1];
       }
-      centA[0] /= N_PER_CLUSTER; centA[1] /= N_PER_CLUSTER;
-      centB[0] /= N_PER_CLUSTER; centB[1] /= N_PER_CLUSTER;
+      centA[0] /= N_PER_CLUSTER;
+      centA[1] /= N_PER_CLUSTER;
+      centB[0] /= N_PER_CLUSTER;
+      centB[1] /= N_PER_CLUSTER;
 
       for (let i = 0; i < n; i++) {
-        const px = emb[i * 2], py = emb[i * 2 + 1];
+        const px = emb[i * 2],
+          py = emb[i * 2 + 1];
         const dA = Math.hypot(px - centA[0], py - centA[1]);
         const dB = Math.hypot(px - centB[0], py - centB[1]);
         if (labels[i] === 0) {
@@ -309,16 +313,24 @@ describe.skipIf(!webGPUAvailable)('WebGPU vs CPU structural equivalence', () => 
     expect(recall).toBeGreaterThan(0.8);
   });
 
-  it('both implementations agree on the cluster label of each point\'s nearest neighbour', () => {
+  it("both implementations agree on the cluster label of each point's nearest neighbour", () => {
     for (let i = 0; i < n; i++) {
-      let cpuMinDist = Infinity, cpuNNLabel = -1;
-      let gpuMinDist = Infinity, gpuNNLabel = -1;
+      let cpuMinDist = Infinity,
+        cpuNNLabel = -1;
+      let gpuMinDist = Infinity,
+        gpuNNLabel = -1;
       for (let j = 0; j < n; j++) {
         if (j === i) continue;
         const dc = dist2D(cpuEmbedding, i, j);
         const dg = dist2D(gpuEmbedding, i, j);
-        if (dc < cpuMinDist) { cpuMinDist = dc; cpuNNLabel = labels[j]; }
-        if (dg < gpuMinDist) { gpuMinDist = dg; gpuNNLabel = labels[j]; }
+        if (dc < cpuMinDist) {
+          cpuMinDist = dc;
+          cpuNNLabel = labels[j];
+        }
+        if (dg < gpuMinDist) {
+          gpuMinDist = dg;
+          gpuNNLabel = labels[j];
+        }
       }
       // Both implementations must agree with the ground-truth cluster label
       // and with each other.
@@ -370,8 +382,16 @@ describe.skipIf(!webGPUAvailable)('WebGPU embedding quality vs umap-learn', () =
       const rng = makeRng(seed);
       const init = spectralInit(graph, n, 2, rng, data);
       const emb = await gpu.optimize(
-        init, new Uint32Array(graph.rows), new Uint32Array(graph.cols), eps,
-        n, 2, nEpochs, UMAP_PARAMS, undefined, rng
+        init,
+        new Uint32Array(graph.rows),
+        new Uint32Array(graph.cols),
+        eps,
+        n,
+        2,
+        nEpochs,
+        UMAP_PARAMS,
+        undefined,
+        rng
       );
       sumT += trustworthiness(data, rowsOf(emb, 2), k);
       sumP += knnPreservation(data, rowsOf(emb, 2), k);

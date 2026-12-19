@@ -110,14 +110,20 @@ describe('input validation', () => {
 
     it('rejects input that is not a supported shape', () => {
       expect(() => normalizeInput({} as never, 'test')).toThrow(/expected number\[\]\[\]/);
-      expect(() => normalizeInput([1, 2, 3] as never, 'test')).toThrow(/number\[\] or Float32Array/);
+      expect(() => normalizeInput([1, 2, 3] as never, 'test')).toThrow(
+        /number\[\] or Float32Array/
+      );
       expect(() => normalizeInput(null as never, 'test')).toThrow(/expected number\[\]\[\]/);
     });
 
     it('rejects flat data with a bad dim or length', () => {
       const data = new Float32Array(6);
-      expect(() => normalizeInput({ data, dim: 0 }, 'test')).toThrow(/dim must be a positive integer/);
-      expect(() => normalizeInput({ data, dim: 1.5 }, 'test')).toThrow(/dim must be a positive integer/);
+      expect(() => normalizeInput({ data, dim: 0 }, 'test')).toThrow(
+        /dim must be a positive integer/
+      );
+      expect(() => normalizeInput({ data, dim: 1.5 }, 'test')).toThrow(
+        /dim must be a positive integer/
+      );
       expect(() => normalizeInput({ data, dim: 4 }, 'test')).toThrow(/not a multiple of dim 4/);
     });
 
@@ -129,9 +135,9 @@ describe('input validation', () => {
   describe('fit()', () => {
     it('rejects empty input', async () => {
       await expect(new UMAP().fit([])).rejects.toThrow('UMAP.fit(): input is empty');
-      await expect(
-        new UMAP().fit({ data: new Float32Array(0), dim: 3 })
-      ).rejects.toThrow('UMAP.fit(): input is empty');
+      await expect(new UMAP().fit({ data: new Float32Array(0), dim: 3 })).rejects.toThrow(
+        'UMAP.fit(): input is empty'
+      );
       expect(knnMock).not.toHaveBeenCalled();
     });
 
@@ -199,9 +205,7 @@ describe('input validation', () => {
       await expect(umap.transform(makeVectors(2, 5))).rejects.toThrow(
         'UMAP.transform(): points have 5 dimensions but the model was fitted on 4'
       );
-      await expect(umap.transform(flatten(makeVectors(2, 3)))).rejects.toThrow(
-        /fitted on 4/
-      );
+      await expect(umap.transform(flatten(makeVectors(2, 3)))).rejects.toThrow(/fitted on 4/);
     });
 
     it('rejects empty and non-finite input', async () => {
@@ -280,9 +284,7 @@ describe('input validation', () => {
     });
 
     it('fit() validates options too', async () => {
-      await expect(fit(makeVectors(5, 3), { nComponents: 0 })).rejects.toThrow(
-        /nComponents/
-      );
+      await expect(fit(makeVectors(5, 3), { nComponents: 0 })).rejects.toThrow(/nComponents/);
     });
   });
 
@@ -356,8 +358,10 @@ describe('input validation', () => {
       const before = umap.embedding;
 
       // Make the layout stage (pruning + init + SGD start) fail on the next fit().
-      vi.spyOn(umap as unknown as { _startLayout: () => Promise<unknown> }, '_startLayout')
-        .mockRejectedValueOnce(new Error('boom'));
+      vi.spyOn(
+        umap as unknown as { _startLayout: () => Promise<unknown> },
+        '_startLayout'
+      ).mockRejectedValueOnce(new Error('boom'));
       await expect(umap.fit(makeVectors(6, 3))).rejects.toThrow('boom');
 
       const first = await indexOfCall(0);

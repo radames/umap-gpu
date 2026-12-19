@@ -1,0 +1,6 @@
+dist/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
+src/__tests__/fixtures/
+package-lock.json
+bun.lock

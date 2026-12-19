@@ -36,6 +36,7 @@ Tags are `v`-prefixed (e.g. `v0.1.0`). Releases are cut from `main`.
      `package.json` version to the registry).
 
 5. **Cut the release** (this is what triggers publishing):
+
    ```bash
    gh release create vX.Y.Z --repo radames/umap-gpu --target main --title "vX.Y.Z" --notes "…release notes…"
    ```
@@ -48,8 +49,10 @@ Tags are `v`-prefixed (e.g. `v0.1.0`). Releases are cut from `main`.
    ```
 
 ## If the run fails before the "Publish" step
+
 Nothing was published, so it's safe to redo. Delete the failed release + tag,
 fix the cause, push, and recreate:
+
 ```bash
 gh release delete vX.Y.Z --repo radames/umap-gpu --yes --cleanup-tag
 git push origin main                 # after committing the fix
@@ -57,6 +60,7 @@ gh release create vX.Y.Z --repo radames/umap-gpu --target main --title "vX.Y.Z" 
 ```
 
 ## Notes
+
 - `prepublishOnly` runs `npm test && npm run build`.
 - `package.json` stays at `0.0.0` on purpose, so no release tag can collide with it.
 - The repository is a fork of `Achuttarsing/umap-gpu`, so `gh` defaults to the

@@ -132,7 +132,10 @@ describe('spectralInit', () => {
       let minGap = Infinity;
       for (let a = 0; a < 6; a++) {
         for (let b = a + 1; b < 6; b++) {
-          minGap = Math.min(minGap, Math.hypot(centroids[a][0] - centroids[b][0], centroids[a][1] - centroids[b][1]));
+          minGap = Math.min(
+            minGap,
+            Math.hypot(centroids[a][0] - centroids[b][0], centroids[a][1] - centroids[b][1])
+          );
         }
       }
       // Layout is scaled to [0, 10]; stacked components would have gap ~0.

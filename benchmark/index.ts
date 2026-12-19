@@ -73,7 +73,10 @@ describe.sequential('CPU', () => {
       const t0 = performance.now();
 
       const { indices, distances } = bruteForceKNN(vectors, N_NEIGHBORS);
-      const graph = pruneGraph(computeFuzzySimplicialSet(indices, distances, N_NEIGHBORS), N_EPOCHS);
+      const graph = pruneGraph(
+        computeFuzzySimplicialSet(indices, distances, N_NEIGHBORS),
+        N_EPOCHS
+      );
       const epochsPerSample = computeEpochsPerSample(graph.vals, N_EPOCHS);
       const embedding = makeInitialEmbedding(n);
       cpuSgd(embedding, graph, epochsPerSample, n, 2, N_EPOCHS, SGD_PARAMS);
@@ -110,7 +113,10 @@ describe.sequential('GPU', () => {
       const t0 = performance.now();
 
       const { indices, distances } = bruteForceKNN(vectors, N_NEIGHBORS);
-      const graph = pruneGraph(computeFuzzySimplicialSet(indices, distances, N_NEIGHBORS), N_EPOCHS);
+      const graph = pruneGraph(
+        computeFuzzySimplicialSet(indices, distances, N_NEIGHBORS),
+        N_EPOCHS
+      );
       const epochsPerSample = computeEpochsPerSample(graph.vals, N_EPOCHS);
       const embedding = makeInitialEmbedding(n);
 

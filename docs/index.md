@@ -2,8 +2,8 @@
 layout: home
 
 hero:
-  name: "umap-gpu"
-  text: "GPU-accelerated UMAP"
+  name: 'umap-gpu'
+  text: 'GPU-accelerated UMAP'
   tagline: Embed millions of high-dimensional vectors into 2D in seconds — not minutes.
   actions:
     - theme: brand

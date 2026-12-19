@@ -28,8 +28,7 @@ import { exactKnn } from './test-helpers';
 // ─── WebGPU availability ──────────────────────────────────────────────────────
 
 // Set synchronously by setup-webgpu.ts before this module is evaluated.
-const webGPUAvailable: boolean =
-  (globalThis as Record<string, unknown>).__webGPUAvailable === true;
+const webGPUAvailable: boolean = (globalThis as Record<string, unknown>).__webGPUAvailable === true;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -50,15 +49,11 @@ function makeTwoClusters(
   const labels: number[] = [];
 
   for (let i = 0; i < nPerCluster; i++) {
-    vectors.push(
-      Array.from({ length: dim }, (_, d) => Math.sin(i * 1.1 + d * 0.7) * 0.4)
-    );
+    vectors.push(Array.from({ length: dim }, (_, d) => Math.sin(i * 1.1 + d * 0.7) * 0.4));
     labels.push(0);
   }
   for (let i = 0; i < nPerCluster; i++) {
-    vectors.push(
-      Array.from({ length: dim }, (_, d) => center + Math.sin(i * 1.1 + d * 0.7) * 0.4)
-    );
+    vectors.push(Array.from({ length: dim }, (_, d) => center + Math.sin(i * 1.1 + d * 0.7) * 0.4));
     labels.push(1);
   }
 
@@ -117,7 +112,7 @@ describe.skipIf(!webGPUAvailable)('UMAP end-to-end output correctness (WebGPU pa
     const initialEmbedding = new Float32Array(n * 2);
     for (let i = 0; i < n; i++) {
       const cx = labels[i] === 0 ? -4.0 : 4.0;
-      initialEmbedding[i * 2]     = cx + Math.sin(i * 0.9) * 0.5;
+      initialEmbedding[i * 2] = cx + Math.sin(i * 0.9) * 0.5;
       initialEmbedding[i * 2 + 1] = Math.cos(i * 1.3) * 0.5;
     }
 
@@ -129,7 +124,7 @@ describe.skipIf(!webGPUAvailable)('UMAP end-to-end output correctness (WebGPU pa
       new Uint32Array(graph.cols),
       epochsPerSample,
       n,
-      2,          // nComponents
+      2, // nComponents
       N_EPOCHS,
       UMAP_PARAMS
     );
@@ -177,11 +172,14 @@ describe.skipIf(!webGPUAvailable)('UMAP end-to-end output correctness (WebGPU pa
       target[0] += embedding[i * 2];
       target[1] += embedding[i * 2 + 1];
     }
-    centA[0] /= N_PER_CLUSTER;  centA[1] /= N_PER_CLUSTER;
-    centB[0] /= N_PER_CLUSTER;  centB[1] /= N_PER_CLUSTER;
+    centA[0] /= N_PER_CLUSTER;
+    centA[1] /= N_PER_CLUSTER;
+    centB[0] /= N_PER_CLUSTER;
+    centB[1] /= N_PER_CLUSTER;
 
     for (let i = 0; i < n; i++) {
-      const px = embedding[i * 2], py = embedding[i * 2 + 1];
+      const px = embedding[i * 2],
+        py = embedding[i * 2 + 1];
       const dA = Math.hypot(px - centA[0], py - centA[1]);
       const dB = Math.hypot(px - centB[0], py - centB[1]);
 
@@ -194,8 +192,10 @@ describe.skipIf(!webGPUAvailable)('UMAP end-to-end output correctness (WebGPU pa
   });
 
   it('mean intra-cluster distance is much less than mean inter-cluster distance', () => {
-    let intraSum = 0, intraCount = 0;
-    let interSum = 0, interCount = 0;
+    let intraSum = 0,
+      intraCount = 0;
+    let interSum = 0,
+      interCount = 0;
 
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
@@ -238,7 +238,16 @@ describe.skipIf(!webGPUAvailable)('UMAP end-to-end output correctness (WebGPU pa
   // Verify with a 2-node, 1-epoch run: nothing may move in epoch 0.
 
   // Two points, each other's only neighbour (k = 2 counts self).
-  const pairKnn = { indices: [[0, 1], [1, 0]], distances: [[0, 0.5], [0, 0.5]] };
+  const pairKnn = {
+    indices: [
+      [0, 1],
+      [1, 0],
+    ],
+    distances: [
+      [0, 0.5],
+      [0, 0.5],
+    ],
+  };
 
   it('GPU: edges do not fire at epoch 0 — epoch_of_next_sample is deferred', async () => {
     const graph = computeFuzzySimplicialSet(pairKnn.indices, pairKnn.distances, 2);
@@ -253,9 +262,9 @@ describe.skipIf(!webGPUAvailable)('UMAP end-to-end output correctness (WebGPU pa
       new Uint32Array(graph.rows),
       new Uint32Array(graph.cols),
       eps,
-      2,   // nVertices
-      2,   // nComponents
-      1,   // nEpochs — only epoch 0; edges must not fire
+      2, // nVertices
+      2, // nComponents
+      1, // nEpochs — only epoch 0; edges must not fire
       UMAP_PARAMS
     );
 
@@ -281,15 +290,18 @@ describe.skipIf(!webGPUAvailable)('UMAP end-to-end output correctness (WebGPU pa
       new Uint32Array(graph.rows),
       new Uint32Array(graph.cols),
       eps,
-      2,   // nVertices
-      2,   // nComponents
-      2,   // nEpochs — epoch 0 (no fire) + epoch 1 (fires)
+      2, // nVertices
+      2, // nComponents
+      2, // nEpochs — epoch 0 (no fire) + epoch 1 (fires)
       { ...UMAP_PARAMS, gamma: 0 }
     );
 
     let changed = false;
     for (let i = 0; i < before.length; i++) {
-      if (Math.abs(result[i] - before[i]) > 1e-4) { changed = true; break; }
+      if (Math.abs(result[i] - before[i]) > 1e-4) {
+        changed = true;
+        break;
+      }
     }
     expect(changed).toBe(true);
   });

@@ -12,9 +12,9 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
@@ -25,7 +25,7 @@ jobs:
       - name: Set version from tag
         run: npm version ${{ github.ref_name }} --no-git-tag-version
 
-      # `npm stage` needs a recent npm; the one bundled with Node may be older.
+      # Trusted publishing needs a recent npm; the one bundled with Node may be older.
       - name: Update npm
         run: npm install -g npm@latest
 
@@ -37,9 +37,7 @@ jobs:
       - name: Build
         run: npm run build
 
-      # Staged: the version goes live only after it is approved on npmjs.com with 2FA.
-      # The trusted publisher for this package allows `npm stage publish` only.
-      - name: Stage for publishing
-        run: npm stage publish . --access public
+      - name: Publish
+        run: npm publish --access public
         env:
-          UMAP_SKIP_GPU_TESTS: '1'
+          UMAP_SKIP_GPU_TESTS: '1' # prepublishOnly runs the tests again

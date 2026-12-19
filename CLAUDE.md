@@ -16,7 +16,7 @@ npm run format        # Prettier over the whole repo (format:check to verify onl
 npx vitest run src/__tests__/umap-output.test.ts
 
 # Release to npm: publishing is CI-only (GitHub Release → Actions OIDC trusted
-# publishing). Do NOT run `npm publish` locally — auth is CI-only and it bypasses
+# publishing). CI stages the version; it goes live once approved on npmjs.com with 2FA. Do NOT run `npm publish` locally — auth is CI-only and it bypasses
 # the pipeline. Cut a release (the tag drives the version):
 gh release create vX.Y.Z --repo radames/umap-gpu --target main --title vX.Y.Z --notes "..."
 # Do NOT bump package.json to the tag: it stays at 0.0.0, and `npm version <tag>`

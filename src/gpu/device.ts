@@ -1,9 +1,14 @@
 /**
  * WebGPU device management — handles adapter/device acquisition and
- * provides a single shared device instance.
+ * provides a single shared device instance, plus the compute pipelines
+ * compiled for it.
  */
 
+import sgdShaderCode from './shaders/sgd.wgsl?raw';
+import applyForcesShaderCode from './shaders/apply-forces.wgsl?raw';
+
 let cachedDevice: GPUDevice | null = null;
+let pendingDevice: Promise<GPUDevice | null> | null = null;
 
 /**
  * Request and cache a WebGPU device. Returns null if WebGPU is not available.
@@ -13,22 +18,72 @@ let cachedDevice: GPUDevice | null = null;
  */
 export async function getGPUDevice(): Promise<GPUDevice | null> {
   if (cachedDevice) return cachedDevice;
+  if (pendingDevice) return pendingDevice;
 
   if (typeof navigator === 'undefined' || !navigator.gpu) {
     return null;
   }
 
-  const adapter = await navigator.gpu.requestAdapter();
-  if (!adapter) return null;
+  // Concurrent callers share one request instead of creating several devices.
+  pendingDevice = (async () => {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) return null;
+    const device = await adapter.requestDevice();
+    cachedDevice = device;
+    // Clear the device and everything compiled for it if the device is lost.
+    device.lost.then(() => {
+      if (cachedDevice === device) cachedDevice = null;
+      pipelineCache.delete(device);
+    });
+    return device;
+  })();
+  try {
+    return await pendingDevice;
+  } finally {
+    pendingDevice = null;
+  }
+}
 
-  cachedDevice = await adapter.requestDevice();
+/** The two compute pipelines of one SGD epoch. @internal */
+export interface SgdPipelines {
+  sgd: GPUComputePipeline;
+  applyForces: GPUComputePipeline;
+}
 
-  // Clear cache if the device is lost
-  cachedDevice.lost.then(() => {
-    cachedDevice = null;
-  });
+const pipelineCache = new WeakMap<GPUDevice, Promise<SgdPipelines>>();
 
-  return cachedDevice;
+/**
+ * The SGD and apply-forces compute pipelines for `device`, compiled once per
+ * device and reused by every fit (shader compilation is the slowest part of
+ * starting a GPU run). The entry is dropped when the device is lost, and when
+ * compilation fails so a later call can retry.
+ *
+ * @internal
+ */
+export function getSgdPipelines(device: GPUDevice): Promise<SgdPipelines> {
+  let entry = pipelineCache.get(device);
+  if (!entry) {
+    entry = (async () => ({
+      sgd: await createPipeline(device, sgdShaderCode),
+      applyForces: await createPipeline(device, applyForcesShaderCode),
+    }))();
+    pipelineCache.set(device, entry);
+    entry.catch(() => {
+      if (pipelineCache.get(device) === entry) pipelineCache.delete(device);
+    });
+  }
+  return entry;
+}
+
+function createPipeline(device: GPUDevice, code: string): Promise<GPUComputePipeline> {
+  const descriptor: GPUComputePipelineDescriptor = {
+    layout: 'auto',
+    compute: { module: device.createShaderModule({ code }), entryPoint: 'main' },
+  };
+  // The async variant compiles without blocking the main thread.
+  return typeof device.createComputePipelineAsync === 'function'
+    ? device.createComputePipelineAsync(descriptor)
+    : Promise.resolve(device.createComputePipeline(descriptor));
 }
 
 /**

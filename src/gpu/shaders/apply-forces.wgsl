@@ -14,7 +14,7 @@ struct ApplyParams {
 }
 
 // Must match FORCE_SCALE in sgd.wgsl
-const FORCE_SCALE : f32 = 65536.0;
+const FORCE_SCALE : f32 = 4096.0;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {

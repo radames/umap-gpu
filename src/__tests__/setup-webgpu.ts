@@ -15,6 +15,10 @@
  */
 
 try {
+  // Dawn's native module aborts the Node process on GitHub's Linux runners, which
+  // a catch cannot stop, so CI sets this to keep the module from loading at all.
+  if (process.env.UMAP_SKIP_GPU_TESTS) throw new Error('GPU tests disabled');
+
   const { create, globals } = await import('webgpu');
 
   // Install GPUBufferUsage, GPUMapMode, GPUShaderStage, … into globalThis.

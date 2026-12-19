@@ -11,16 +11,16 @@ function fit(
   vectors: UMAPInput,
   opts?: UMAPOptions,
   onProgress?: ProgressCallback | FitOptions
-): Promise<Float32Array>
+): Promise<Float32Array>;
 ```
 
 **Parameters**
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `vectors` | `UMAPInput` | High-dimensional input points: `number[][]`, `Float32Array[]`, or a flat `{ data, dim }`. See [`UMAPInput`](#umapinput). |
-| `opts` | `UMAPOptions` | Optional configuration. See [Configuration](/guide/configuration). |
-| `onProgress` | `ProgressCallback \| FitOptions` | Optional progress callback, or `{ onProgress, signal }`. See [Progress and cancellation](#progress-and-cancellation). |
+| Parameter    | Type                             | Description                                                                                                              |
+| ------------ | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `vectors`    | `UMAPInput`                      | High-dimensional input points: `number[][]`, `Float32Array[]`, or a flat `{ data, dim }`. See [`UMAPInput`](#umapinput). |
+| `opts`       | `UMAPOptions`                    | Optional configuration. See [Configuration](/guide/configuration).                                                       |
+| `onProgress` | `ProgressCallback \| FitOptions` | Optional progress callback, or `{ onProgress, signal }`. See [Progress and cancellation](#progress-and-cancellation).    |
 
 **Returns**
 
@@ -80,7 +80,7 @@ Throws if an option is out of range; see [Validation](#validation).
 #### `embedding`
 
 ```ts
-embedding: Float32Array | null
+embedding: Float32Array | null;
 ```
 
 The training embedding, row-major `[n × nComponents]`: the result of the last
@@ -150,10 +150,10 @@ different dimensionality than the training data.
 
 **Parameters**
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `vectors` | `UMAPInput` | High-dimensional input points to project. |
-| `normalize` | `boolean` | When `true`, min-max normalises each dimension of the returned embedding to [0, 1]. The stored training embedding is never mutated. Default: `false`. |
+| Parameter   | Type        | Description                                                                                                                                           |
+| ----------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vectors`   | `UMAPInput` | High-dimensional input points to project.                                                                                                             |
+| `normalize` | `boolean`   | When `true`, min-max normalises each dimension of the returned embedding to [0, 1]. The stored training embedding is never mutated. Default: `false`. |
 
 Returns a `Float32Array` of shape `[nNew × nComponents]`.
 
@@ -171,11 +171,11 @@ async fit_transform(
 
 **Parameters**
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `vectors` | `UMAPInput` | High-dimensional input points. |
-| `onProgress` | `ProgressCallback \| FitOptions` | Optional progress callback, or `{ onProgress, signal }`. See [Progress and cancellation](#progress-and-cancellation). |
-| `normalize` | `boolean` | When `true`, min-max normalises each dimension of the returned embedding to [0, 1]. The stored training embedding is never mutated. Default: `false`. |
+| Parameter    | Type                             | Description                                                                                                                                           |
+| ------------ | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vectors`    | `UMAPInput`                      | High-dimensional input points.                                                                                                                        |
+| `onProgress` | `ProgressCallback \| FitOptions` | Optional progress callback, or `{ onProgress, signal }`. See [Progress and cancellation](#progress-and-cancellation).                                 |
+| `normalize`  | `boolean`                        | When `true`, min-max normalises each dimension of the returned embedding to [0, 1]. The stored training embedding is never mutated. Default: `false`. |
 
 **Example**
 
@@ -207,13 +207,13 @@ only the stages that depend on what changed.
 setParams(opts: UMAPOptions): this
 ```
 
-| Changed option | Recomputed |
-|---|---|
-| `minDist`, `spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`, `backend`, `init` | layout only |
-| `localConnectivity`, `setOpMixRatio`, `nNeighbors` up to the neighbor count already searched | fuzzy graph + layout |
-| `nNeighbors` above the count already searched (see [`maxNeighbors`](/guide/configuration#maxneighbors)), `hnsw` | k-NN + graph + layout |
-| `seed` | nothing: the random stream restarts from the new seed |
-| `debug` | nothing |
+| Changed option                                                                                                              | Recomputed                                            |
+| --------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `minDist`, `spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`, `backend`, `init` | layout only                                           |
+| `localConnectivity`, `setOpMixRatio`, `nNeighbors` up to the neighbor count already searched                                | fuzzy graph + layout                                  |
+| `nNeighbors` above the count already searched (see [`maxNeighbors`](/guide/configuration#maxneighbors)), `hnsw`             | k-NN + graph + layout                                 |
+| `seed`                                                                                                                      | nothing: the random stream restarts from the new seed |
+| `debug`                                                                                                                     | nothing                                               |
 
 The new layout run starts from the current embedding (a warm start), so
 points move from where they are instead of jumping to a new initialisation.
@@ -226,9 +226,9 @@ Options are merged into the current ones; passing a key with the value
 options are invalid (see [Validation](#validation)). Returns `this`.
 
 ```ts
-umap.setParams({ minDist: 0.5 });        // layout only
-umap.setParams({ nNeighbors: 8 });       // graph from the cached k-NN, then layout
-umap.setParams({ init: 'spectral' });    // re-initialize on the next step()
+umap.setParams({ minDist: 0.5 }); // layout only
+umap.setParams({ nNeighbors: 8 }); // graph from the cached k-NN, then layout
+umap.setParams({ init: 'spectral' }); // re-initialize on the next step()
 ```
 
 #### `initializeFit(vectors?)`
@@ -336,7 +336,7 @@ stays responsive and an abort from a button click is seen promptly.
 const controller = new AbortController();
 cancelButton.onclick = () => controller.abort();
 try {
-  await umap.fit(vectors, { signal: controller.signal, onProgress: (e, n) => bar.value = e / n });
+  await umap.fit(vectors, { signal: controller.signal, onProgress: (e, n) => (bar.value = e / n) });
 } catch (err) {
   if ((err as Error).name !== 'AbortError') throw err;
   // umap still holds the previous model, if any.
@@ -360,12 +360,12 @@ Invalid input fails fast with a descriptive `Error`:
 Fast synchronous heuristic: returns `true` if `navigator.gpu` exists in the current runtime.
 
 ```ts
-function isWebGPUAvailable(): boolean
+function isWebGPUAvailable(): boolean;
 ```
 
 > **Note:** A `true` result does **not** guarantee a WebGPU adapter can be
 > acquired — `requestAdapter()` may still return `null` (no compatible GPU,
-> or the browser has disabled WebGPU for the page).  Use
+> or the browser has disabled WebGPU for the page). Use
 > `checkWebGPUAvailable()` for a reliable async check.
 
 **Example**
@@ -386,7 +386,7 @@ Reliably check whether WebGPU is usable by attempting to acquire an adapter.
 The result is cached — repeated calls are free.
 
 ```ts
-function checkWebGPUAvailable(): Promise<boolean>
+function checkWebGPUAvailable(): Promise<boolean>;
 ```
 
 **Example**
@@ -408,10 +408,7 @@ if (await checkWebGPUAvailable()) {
 ### `UMAPInput`
 
 ```ts
-type UMAPInput =
-  | number[][]
-  | Float32Array[]
-  | { data: Float32Array; dim: number };
+type UMAPInput = number[][] | Float32Array[] | { data: Float32Array; dim: number };
 ```
 
 Accepted by `fit()`, `transform()` and `fit_transform()`. The flat form holds
@@ -420,11 +417,7 @@ without copying, which avoids allocating one array per point for large inputs.
 
 ```ts
 // 3 points in 4 dimensions
-const data = new Float32Array([
-  0.1, 0.2, 0.3, 0.4,
-  0.5, 0.6, 0.7, 0.8,
-  0.9, 1.0, 1.1, 1.2,
-]);
+const data = new Float32Array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2]);
 const embedding = await fit({ data, dim: 4 });
 ```
 

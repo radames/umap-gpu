@@ -97,8 +97,17 @@ export class GPUSgd {
   ): GPUSgdRun {
     if (!this.device) throw new Error('GPUSgd.begin(): call init() first');
     return new GPUSgdRun(
-      this.device, this.pipelines, embedding, head, tail, epochsPerSample,
-      nVertices, nComponents, nEpochs, params, rng
+      this.device,
+      this.pipelines,
+      embedding,
+      head,
+      tail,
+      epochsPerSample,
+      nVertices,
+      nComponents,
+      nEpochs,
+      params,
+      rng
     );
   }
 
@@ -121,7 +130,15 @@ export class GPUSgd {
     rng: () => number = Math.random
   ): Promise<Float32Array> {
     const run = this.begin(
-      embedding, head, tail, epochsPerSample, nVertices, nComponents, nEpochs, params, rng
+      embedding,
+      head,
+      tail,
+      epochsPerSample,
+      nVertices,
+      nComponents,
+      nEpochs,
+      params,
+      rng
     );
     try {
       while (run.epoch < nEpochs) {
@@ -204,25 +221,31 @@ export class GPUSgdRun {
 
       // Forces buffer: atomic<i32> accumulator, zero-initialized.
       // Shared between the SGD pass (writes) and the apply-forces pass (reads+resets).
-      const forcesBuf = this.track(device.createBuffer({
-        size: this.nEmbeddingElements * 4,
-        usage: GPUBufferUsage.STORAGE,
-        mappedAtCreation: true,
-      }));
+      const forcesBuf = this.track(
+        device.createBuffer({
+          size: this.nEmbeddingElements * 4,
+          usage: GPUBufferUsage.STORAGE,
+          mappedAtCreation: true,
+        })
+      );
       new Int32Array(forcesBuf.getMappedRange()).fill(0);
       forcesBuf.unmap();
 
       // SGD params uniform buffer: 4×u32 + 4×f32 = 32 bytes
-      this.sgdParamsBuf = this.track(device.createBuffer({
-        size: 32,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      }));
+      this.sgdParamsBuf = this.track(
+        device.createBuffer({
+          size: 32,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        })
+      );
 
       // Apply-forces params uniform buffer: u32 + f32 = 8 bytes (padded to 16 for alignment)
-      this.applyParamsBuf = this.track(device.createBuffer({
-        size: 16,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      }));
+      this.applyParamsBuf = this.track(
+        device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        })
+      );
 
       // Bind groups are created once per run: they capture buffer references,
       // not contents, so later writeBuffer() updates of the uniforms are seen
@@ -335,10 +358,12 @@ export class GPUSgdRun {
   async read(): Promise<Float32Array> {
     this.assertLive();
     if (!this.readBuf) {
-      this.readBuf = this.track(this.device.createBuffer({
-        size: this.byteLength,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-      }));
+      this.readBuf = this.track(
+        this.device.createBuffer({
+          size: this.byteLength,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        })
+      );
     }
     const readBuf = this.readBuf;
     const enc = this.device.createCommandEncoder();
@@ -371,11 +396,13 @@ export class GPUSgdRun {
   }
 
   private makeBuffer(data: Float32Array | Uint32Array, usage: number): GPUBuffer {
-    const buf = this.track(this.device.createBuffer({
-      size: data.byteLength,
-      usage,
-      mappedAtCreation: true,
-    }));
+    const buf = this.track(
+      this.device.createBuffer({
+        size: data.byteLength,
+        usage,
+        mappedAtCreation: true,
+      })
+    );
     if (data instanceof Float32Array) {
       new Float32Array(buf.getMappedRange()).set(data);
     } else {

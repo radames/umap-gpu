@@ -179,8 +179,17 @@ export class LayoutRun {
     const { graph, epochsPerSample, nVertices, nComponents, nEpochs, params, rng } = this.config;
     const embedding = this.initial.slice();
     return new CpuSgdRun(
-      embedding, embedding, graph.rows, graph.cols, epochsPerSample,
-      nVertices, nComponents, nEpochs, params, true, rng
+      embedding,
+      embedding,
+      graph.rows,
+      graph.cols,
+      epochsPerSample,
+      nVertices,
+      nComponents,
+      nEpochs,
+      params,
+      true,
+      rng
     );
   }
 

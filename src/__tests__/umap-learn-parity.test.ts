@@ -31,7 +31,11 @@ import { cpuSgd } from '../fallback/cpu-sgd';
 import { makeRng } from '../rng';
 import { exactKnn, knnPreservation, rowsOf, trustworthiness } from './test-helpers';
 
-interface Coo { rows?: number[]; cols?: number[]; vals: number[] }
+interface Coo {
+  rows?: number[];
+  cols?: number[];
+  vals: number[];
+}
 interface Fixture {
   umapLearnVersion: string;
   nNeighbors: number;
@@ -183,10 +187,7 @@ function columnScale(ref: number[][]): number {
 
 describe(`umap-learn ${fx.umapLearnVersion} parity: spectral layout`, () => {
   it('disconnected graph (2 components): multi_component_layout matches up to sign', () => {
-    const g = pruneGraph(
-      computeFuzzySimplicialSet(fx.knnIndices, fx.knnDistances, k),
-      fx.nEpochs
-    );
+    const g = pruneGraph(computeFuzzySimplicialSet(fx.knnIndices, fx.knnDistances, k), fx.nEpochs);
     const ours = spectralLayout(g, n, 2, makeRng(0), fx.data);
     // Component of each point: by the sign of the ±unit meta-layout offset in x.
     const groups = Int32Array.from(fx.spectralLayout, (r) => (r[0] > 0 ? 0 : 1));
@@ -216,11 +217,23 @@ function cpuPipeline(data: number[][], nNeighbors: number, seed: number): Float3
   const nEpochs = 500; // umap-learn's default for n <= 10,000
   const rng = makeRng(seed);
   const knn = exactKnn(data, nNeighbors);
-  const graph = pruneGraph(computeFuzzySimplicialSet(knn.indices, knn.distances, nNeighbors), nEpochs);
+  const graph = pruneGraph(
+    computeFuzzySimplicialSet(knn.indices, knn.distances, nNeighbors),
+    nEpochs
+  );
   const emb = spectralInit(graph, data.length, 2, rng, data);
   const { a, b } = findAB(0.1, 1.0);
-  return cpuSgd(emb, graph, computeEpochsPerSample(graph.vals, nEpochs), data.length, 2, nEpochs,
-    { a, b }, undefined, rng);
+  return cpuSgd(
+    emb,
+    graph,
+    computeEpochsPerSample(graph.vals, nEpochs),
+    data.length,
+    2,
+    nEpochs,
+    { a, b },
+    undefined,
+    rng
+  );
 }
 
 describe(`umap-learn ${fx.umapLearnVersion} parity: embedding quality (CPU)`, () => {

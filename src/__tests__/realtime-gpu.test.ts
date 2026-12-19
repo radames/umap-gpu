@@ -25,8 +25,7 @@ import { UMAP } from '../umap';
 import { getGPUDevice } from '../gpu/device';
 import { AUTO_GPU_MIN_POINTS, resolveBackend } from '../layout-run';
 
-const webGPUAvailable: boolean =
-  (globalThis as Record<string, unknown>).__webGPUAvailable === true;
+const webGPUAvailable: boolean = (globalThis as Record<string, unknown>).__webGPUAvailable === true;
 
 const here = dirname(fileURLToPath(import.meta.url));
 const data: number[][] = JSON.parse(
@@ -199,7 +198,7 @@ describe.skipIf(!webGPUAvailable)('real-time API on WebGPU', () => {
     expect(umap.activeBackend).toBe(n >= AUTO_GPU_MIN_POINTS ? 'gpu' : 'cpu');
   });
 
-  it("switching backend with setParams() re-runs the layout on the other path", async () => {
+  it('switching backend with setParams() re-runs the layout on the other path', async () => {
     const umap = new UMAP({ seed: 1, nNeighbors: 10, nEpochs: 20, backend: 'cpu' });
     await umap.fit(data);
     umap.setParams({ backend: 'gpu' });

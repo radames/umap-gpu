@@ -42,7 +42,9 @@
         font-variant-numeric: tabular-nums;
       }
       #status {
-        font: 12px ui-monospace, monospace;
+        font:
+          12px ui-monospace,
+          monospace;
         white-space: pre-line;
         line-height: 1.6;
       }
@@ -68,26 +70,32 @@
   <body>
     <aside>
       <h1>umap-gpu real-time demo</h1>
-      <label>nNeighbors <output id="nNeighbors-out"></output>
+      <label
+        >nNeighbors <output id="nNeighbors-out"></output>
         <input id="nNeighbors" type="range" min="2" max="50" step="1" value="15" />
       </label>
-      <label>minDist <output id="minDist-out"></output>
+      <label
+        >minDist <output id="minDist-out"></output>
         <input id="minDist" type="range" min="0" max="1" step="0.01" value="0.1" />
       </label>
-      <label>repulsionStrength <output id="repulsionStrength-out"></output>
+      <label
+        >repulsionStrength <output id="repulsionStrength-out"></output>
         <input id="repulsionStrength" type="range" min="0.1" max="5" step="0.1" value="1" />
       </label>
-      <label>epochs per frame <output id="epochsPerFrame-out"></output>
+      <label
+        >epochs per frame <output id="epochsPerFrame-out"></output>
         <input id="epochsPerFrame" type="range" min="1" max="50" step="1" value="5" />
       </label>
-      <label>backend
+      <label
+        >backend
         <select id="backend">
           <option value="auto" selected>auto</option>
           <option value="gpu">gpu</option>
           <option value="cpu">cpu</option>
         </select>
       </label>
-      <label>points
+      <label
+        >points
         <select id="points">
           <option value="500">500</option>
           <option value="2000" selected>2,000</option>

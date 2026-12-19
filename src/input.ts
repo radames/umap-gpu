@@ -5,10 +5,7 @@
  * - `{ data, dim }` — a single flat row-major `Float32Array` holding
  *   `data.length / dim` points (no per-row allocation or copying)
  */
-export type UMAPInput =
-  | number[][]
-  | Float32Array[]
-  | { data: Float32Array; dim: number };
+export type UMAPInput = number[][] | Float32Array[] | { data: Float32Array; dim: number };
 
 /** One point per entry; typed-array rows are views, never copies. */
 export type VectorRows = number[][] | Float32Array[];
@@ -70,9 +67,7 @@ export function normalizeInput(
       throw new Error(`${what}: input is empty`);
     }
     if (data.length % dim !== 0) {
-      throw new Error(
-        `${what}: data length ${data.length} is not a multiple of dim ${dim}`
-      );
+      throw new Error(`${what}: data length ${data.length} is not a multiple of dim ${dim}`);
     }
     for (let i = 0; i < data.length; i++) {
       if (!Number.isFinite(data[i])) {
@@ -86,9 +81,7 @@ export function normalizeInput(
     for (let i = 0; i < n; i++) views[i] = data.subarray(i * dim, (i + 1) * dim);
     rows = views;
   } else {
-    throw new Error(
-      `${what}: expected number[][], Float32Array[] or { data: Float32Array, dim }`
-    );
+    throw new Error(`${what}: expected number[][], Float32Array[] or { data: Float32Array, dim }`);
   }
 
   if (expectedDim !== undefined && dim !== expectedDim) {

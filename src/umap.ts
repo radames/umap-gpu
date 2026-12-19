@@ -138,10 +138,7 @@ export async function fit(
  * 300 points over [0, 3 * spread]. The default (minDist 0.1, spread 1) uses
  * the values scipy finds, so it matches umap-learn exactly.
  */
-export function findAB(
-  minDist: number,
-  spread: number
-): { a: number; b: number } {
+export function findAB(minDist: number, spread: number): { a: number; b: number } {
   if (spread === 1.0 && minDist === 0.1) {
     // find_ab_params(1.0, 0.1) from umap-learn 0.6.1 / scipy.
     return { a: 1.5769434605754993, b: 0.8950608781680347 };
@@ -168,12 +165,15 @@ function findABByFitting(minDist: number, spread: number): { a: number; b: numbe
 
   let a = 1.0;
   let b = 1.0;
-  let lambda = 1e-3;  // LM damping
+  let lambda = 1e-3; // LM damping
 
   for (let iter = 0; iter < 500; iter++) {
     // Accumulate J^T r and J^T J for the 2×2 normal equations.
-    let jta = 0, jtb = 0;
-    let jtja = 0, jtjb = 0, jtjab = 0;
+    let jta = 0,
+      jtb = 0;
+    let jtja = 0,
+      jtjb = 0,
+      jtjab = 0;
     let resNorm = 0;
 
     for (let k = 0; k < N; k++) {
@@ -188,10 +188,10 @@ function findABByFitting(minDist: number, spread: number): { a: number; b: numbe
       const ja = -xpow / denom2;
       const jb = x > 0 ? (-2.0 * Math.log(x) * a * xpow) / denom2 : 0.0;
 
-      jta   += ja * res;
-      jtb   += jb * res;
-      jtja  += ja * ja;
-      jtjb  += jb * jb;
+      jta += ja * res;
+      jtb += jb * res;
+      jtja += ja * ja;
+      jtjb += jb * jb;
       jtjab += ja * jb;
     }
 
@@ -336,8 +336,14 @@ function hnswKey(p: Params): string {
 /** Every option the layout (initialisation + SGD) depends on, besides the graph. */
 function layoutKey(p: Params): string {
   return JSON.stringify([
-    p.nComponents, p.nEpochs ?? null, p.minDist, p.spread, p.learningRate,
-    p.repulsionStrength, p.negativeSampleRate, p.backend,
+    p.nComponents,
+    p.nEpochs ?? null,
+    p.minDist,
+    p.spread,
+    p.learningRate,
+    p.repulsionStrength,
+    p.negativeSampleRate,
+    p.backend,
   ]);
 }
 
@@ -393,7 +399,7 @@ function findABMemo(minDist: number, spread: number): { a: number; b: number } {
 }
 
 function toFitOptions(arg: ProgressCallback | FitOptions | undefined): FitOptions {
-  return typeof arg === 'function' ? { onProgress: arg } : arg ?? {};
+  return typeof arg === 'function' ? { onProgress: arg } : (arg ?? {});
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
@@ -729,9 +735,7 @@ export class UMAP {
     const knn = knnStage.index.searchKnn(data, k);
 
     // 2. Build bipartite fuzzy-weight graph (new → training, no symmetrization)
-    const graph = computeTransformFuzzyWeights(
-      knn.indices, knn.distances, k, p.localConnectivity
-    );
+    const graph = computeTransformFuzzyWeights(knn.indices, knn.distances, k, p.localConnectivity);
 
     // 3. Initialize (umap-learn's init_graph_transform): a point with a
     //    weight-1 neighbor starts on it (the lowest such training index);
@@ -898,11 +902,19 @@ export class UMAP {
     }
     if (p.debug) console.time('fuzzy-set');
     const graph = computeFuzzySimplicialSet(
-      indices, distances, k, p.setOpMixRatio, p.localConnectivity
+      indices,
+      distances,
+      k,
+      p.setOpMixRatio,
+      p.localConnectivity
     );
     if (p.debug) console.timeEnd('fuzzy-set');
     return {
-      knn, k, localConnectivity: p.localConnectivity, setOpMixRatio: p.setOpMixRatio, graph,
+      knn,
+      k,
+      localConnectivity: p.localConnectivity,
+      setOpMixRatio: p.setOpMixRatio,
+      graph,
     };
   }
 
@@ -978,9 +990,7 @@ export class UMAP {
     const knn = this._knnValid(p) ? old : await this._buildKnn(old.data, old.n, old.dim, p);
     try {
       const graph =
-        this._graphValid(p, knn) && this._graphStage
-          ? this._graphStage
-          : this._buildGraph(knn, p);
+        this._graphValid(p, knn) && this._graphStage ? this._graphStage : this._buildGraph(knn, p);
       const layout = this._layoutStage;
       if (layout && !restart && this._layoutValid(p, graph)) return layout;
 
@@ -1073,8 +1083,7 @@ function normalizeEmbedding(
     }
     const range = max - min;
     for (let i = 0; i < nPoints; i++) {
-      result[i * nComponents + d] =
-        range > 0 ? (embedding[i * nComponents + d] - min) / range : 0;
+      result[i * nComponents + d] = range > 0 ? (embedding[i * nComponents + d] - min) / range : 0;
     }
   }
   return result;
@@ -1115,10 +1124,7 @@ export function pruneGraph(graph: FuzzyGraph, nEpochs: number): FuzzyGraph {
  *
  * @internal
  */
-export function computeEpochsPerSample(
-  weights: Float32Array,
-  nEpochs: number
-): Float64Array {
+export function computeEpochsPerSample(weights: Float32Array, nEpochs: number): Float64Array {
   let maxWeight = -Infinity;
   for (let i = 0; i < weights.length; i++) {
     if (weights[i] > maxWeight) maxWeight = weights[i];

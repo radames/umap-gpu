@@ -26,8 +26,8 @@ The simplest way to use umap-gpu is the `fit` functional API. Pass an array of h
 import { fit } from '@radames/umap-gpu';
 
 const vectors = [
-  [0.1, 0.4, 0.9, /* ... */],
-  [0.2, 0.3, 0.8, /* ... */],
+  [0.1, 0.4, 0.9 /* ... */],
+  [0.2, 0.3, 0.8 /* ... */],
   // thousands more...
 ];
 
@@ -77,8 +77,8 @@ let busy = false;
 async function frame() {
   if (!busy && !umap.isFinished) {
     busy = true;
-    await umap.step(5);                 // 5 epochs per frame
-    draw(await umap.getEmbedding());    // one GPU readback per frame
+    await umap.step(5); // 5 epochs per frame
+    draw(await umap.getEmbedding()); // one GPU readback per frame
     busy = false;
   }
   requestAnimationFrame(frame);

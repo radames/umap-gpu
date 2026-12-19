@@ -27,7 +27,10 @@ describe('makeRng', () => {
     const b = makeRng(2);
     let differs = false;
     for (let i = 0; i < 20; i++) {
-      if (a() !== b()) { differs = true; break; }
+      if (a() !== b()) {
+        differs = true;
+        break;
+      }
     }
     expect(differs).toBe(true);
   });
@@ -73,7 +76,10 @@ describe('cpuSgd with seed', () => {
 
     let differs = false;
     for (let i = 0; i < embA.length; i++) {
-      if (embA[i] !== embB[i]) { differs = true; break; }
+      if (embA[i] !== embB[i]) {
+        differs = true;
+        break;
+      }
     }
     expect(differs).toBe(true);
   });

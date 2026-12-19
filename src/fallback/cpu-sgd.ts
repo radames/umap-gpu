@@ -83,15 +83,23 @@ export class CpuSgdRun {
    * `onEpoch(epoch, nEpochs)` after each one; if it returns `false`, stop after
    * that epoch. Returns the number of epochs run.
    */
-  runEpochs(
-    count: number,
-    onEpoch?: (epoch: number, nEpochs: number) => unknown
-  ): number {
+  runEpochs(count: number, onEpoch?: (epoch: number, nEpochs: number) => unknown): number {
     const { a, b, gamma = 1.0, negativeSampleRate = 5 } = this.params;
     const {
-      headEmbedding, tailEmbedding, head, tail, epochsPerSample, nTailVertices, dim,
-      nEpochs, moveOther, rng, epochOfNextSample, epochsPerNegativeSample,
-      epochOfNextNegativeSample, alphas,
+      headEmbedding,
+      tailEmbedding,
+      head,
+      tail,
+      epochsPerSample,
+      nTailVertices,
+      dim,
+      nEpochs,
+      moveOther,
+      rng,
+      epochOfNextSample,
+      epochsPerNegativeSample,
+      epochOfNextNegativeSample,
+      alphas,
     } = this;
     const nEdges = head.length;
     const f32 = Math.fround;
@@ -177,8 +185,17 @@ export function cpuSgd(
   rng: () => number = Math.random
 ): Float32Array {
   new CpuSgdRun(
-    embedding, embedding, graph.rows, graph.cols, epochsPerSample,
-    nVertices, nComponents, nEpochs, params, true, rng
+    embedding,
+    embedding,
+    graph.rows,
+    graph.cols,
+    epochsPerSample,
+    nVertices,
+    nComponents,
+    nEpochs,
+    params,
+    true,
+    rng
   ).runEpochs(nEpochs, onProgress);
   return embedding;
 }
@@ -215,8 +232,17 @@ export function cpuSgdTransform(
 ): Float32Array {
   void nNew;
   new CpuSgdRun(
-    embeddingNew, embeddingTrain, graph.rows, graph.cols, epochsPerSample,
-    nTrain, nComponents, nEpochs, params, false, rng
+    embeddingNew,
+    embeddingTrain,
+    graph.rows,
+    graph.cols,
+    epochsPerSample,
+    nTrain,
+    nComponents,
+    nEpochs,
+    params,
+    false,
+    rng
   ).runEpochs(nEpochs, onProgress);
   return embeddingNew;
 }

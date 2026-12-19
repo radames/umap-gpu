@@ -107,8 +107,15 @@ describe.sequential('real-time SGD: CPU vs GPU', () => {
       const epochsPerSample = computeEpochsPerSample(graph.vals, N_EPOCHS);
       const initial = Float32Array.from({ length: n * 2 }, () => 10 * rng());
       const config = (backend: 'cpu' | 'gpu') => ({
-        graph, epochsPerSample, initial, nVertices: n, nComponents: 2,
-        nEpochs: N_EPOCHS, params: PARAMS, rng: makeRng(2), backend,
+        graph,
+        epochsPerSample,
+        initial,
+        nVertices: n,
+        nComponents: 2,
+        nEpochs: N_EPOCHS,
+        params: PARAMS,
+        rng: makeRng(2),
+        backend,
       });
 
       const row: Row = { n, edges: graph.rows.length, start: {}, full: {}, frame: {} };

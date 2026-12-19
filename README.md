@@ -70,11 +70,11 @@ For small datasets you can animate the layout as it optimizes and re-lay it out 
 
 ```ts
 const umap = new UMAP({ nNeighbors: 15, maxNeighbors: 50 }); // k-NN searched once, for up to 50 neighbors
-await umap.initializeFit(vectors);  // k-NN + graph + initial positions, no epochs yet
+await umap.initializeFit(vectors); // k-NN + graph + initial positions, no epochs yet
 
 async function frame() {
   if (!umap.isFinished) {
-    await umap.step(5);              // advance 5 epochs
+    await umap.step(5); // advance 5 epochs
     draw(await umap.getEmbedding()); // read positions back (a GPU readback on the GPU path)
   }
   requestAnimationFrame(frame);
@@ -91,8 +91,8 @@ slider.oninput = () => umap.setParams({ minDist: +slider.value }); // re-layout 
 `fit()`, `transform()` and `fit_transform()` accept any of:
 
 ```ts
-await fit(vectors);                  // number[][]
-await fit(vectors.map(v => new Float32Array(v)));  // Float32Array[]
+await fit(vectors); // number[][]
+await fit(vectors.map((v) => new Float32Array(v))); // Float32Array[]
 await fit({ data: flat, dim: 128 }); // one flat row-major Float32Array, no per-row copies
 ```
 
@@ -102,25 +102,25 @@ Input is validated before any work starts: empty input, rows of different length
 
 ```ts
 const umap = new UMAP({
-  nComponents: 2,      // output dimensions          (default: 2)
-  nNeighbors:  15,     // neighborhood size, counting the point itself (default: 15)
-  maxNeighbors: 50,    // neighbors the k-NN search computes, for setParams() (default: nNeighbors)
-  nEpochs:     500,    // SGD iterations             (default: auto — 500 for <=10k points, 200 otherwise)
-  minDist:     0.1,    // min distance in embedding  (default: 0.1)
-  spread:      1.0,    // scale of the embedding     (default: 1.0)
-  learningRate:       1.0,  // initial SGD step size, decays linearly (default: 1.0)
-  repulsionStrength:  1.0,  // weight of negative samples (default: 1.0)
-  negativeSampleRate: 5,    // negative samples per positive sample (default: 5)
-  localConnectivity:  1.0,  // neighbors assumed fully connected (default: 1.0)
-  setOpMixRatio:      1.0,  // 1 = fuzzy union, 0 = fuzzy intersection (default: 1.0)
-  init:        'spectral', // 'spectral' | 'random' | Float32Array of positions (default: 'spectral')
-  backend:     'auto', // 'auto' (GPU from 512 points) | 'gpu' | 'cpu' (default: 'auto')
-  seed:        42,     // RNG seed for reproducibility (default: none → Math.random)
-  debug:       false,  // console.time() per pipeline stage (default: false)
+  nComponents: 2, // output dimensions          (default: 2)
+  nNeighbors: 15, // neighborhood size, counting the point itself (default: 15)
+  maxNeighbors: 50, // neighbors the k-NN search computes, for setParams() (default: nNeighbors)
+  nEpochs: 500, // SGD iterations             (default: auto — 500 for <=10k points, 200 otherwise)
+  minDist: 0.1, // min distance in embedding  (default: 0.1)
+  spread: 1.0, // scale of the embedding     (default: 1.0)
+  learningRate: 1.0, // initial SGD step size, decays linearly (default: 1.0)
+  repulsionStrength: 1.0, // weight of negative samples (default: 1.0)
+  negativeSampleRate: 5, // negative samples per positive sample (default: 5)
+  localConnectivity: 1.0, // neighbors assumed fully connected (default: 1.0)
+  setOpMixRatio: 1.0, // 1 = fuzzy union, 0 = fuzzy intersection (default: 1.0)
+  init: 'spectral', // 'spectral' | 'random' | Float32Array of positions (default: 'spectral')
+  backend: 'auto', // 'auto' (GPU from 512 points) | 'gpu' | 'cpu' (default: 'auto')
+  seed: 42, // RNG seed for reproducibility (default: none → Math.random)
+  debug: false, // console.time() per pipeline stage (default: false)
   hnsw: {
-    M:               16,  // graph connectivity        (default: 16)
-    efConstruction: 200,  // build-time search width  (default: 200)
-    efSearch:        50,  // query-time search width  (default: 50)
+    M: 16, // graph connectivity        (default: 16)
+    efConstruction: 200, // build-time search width  (default: 200)
+    efSearch: 50, // query-time search width  (default: 50)
   },
 });
 
@@ -137,16 +137,16 @@ console.log(isWebGPUAvailable()); // true → GPU path available, false → CPU 
 
 const umap = new UMAP();
 await umap.fit(vectors);
-console.log(umap.activeBackend);   // 'gpu' | 'cpu': what actually ran
+console.log(umap.activeBackend); // 'gpu' | 'cpu': what actually ran
 ```
 
 ## Browser support
 
-| Feature | Supported in |
-|---------|-------------|
-| WebGPU SGD | Chrome 113+, Edge 113+, Safari 18+ |
+| Feature      | Supported in                       |
+| ------------ | ---------------------------------- |
+| WebGPU SGD   | Chrome 113+, Edge 113+, Safari 18+ |
 | CPU fallback | Any modern browser / Node.js / Bun |
-| HNSW (WASM) | Any environment with WebAssembly |
+| HNSW (WASM)  | Any environment with WebAssembly   |
 
 ## Development
 

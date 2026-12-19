@@ -13,8 +13,16 @@ const MAX_NEIGHBORS = 50;
 const DIM = 32;
 const CLUSTERS = 10;
 const PALETTE = [
-  '#4e79a7', '#f28e2b', '#e15759', '#76b7b2', '#59a14f',
-  '#edc948', '#b07aa1', '#ff9da7', '#9c755f', '#bab0ac',
+  '#4e79a7',
+  '#f28e2b',
+  '#e15759',
+  '#76b7b2',
+  '#59a14f',
+  '#edc948',
+  '#b07aa1',
+  '#ff9da7',
+  '#9c755f',
+  '#bab0ac',
 ];
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -185,7 +193,10 @@ function draw(): void {
   const emb = embedding;
   if (!emb || emb.length !== labels.length * 2) return;
 
-  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  let x0 = Infinity,
+    x1 = -Infinity,
+    y0 = Infinity,
+    y1 = -Infinity;
   for (let i = 0; i < emb.length; i += 2) {
     x0 = Math.min(x0, emb[i]);
     x1 = Math.max(x1, emb[i]);

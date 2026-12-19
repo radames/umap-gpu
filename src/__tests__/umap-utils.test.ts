@@ -23,7 +23,7 @@ describe('findAB', () => {
 
   it('matches umap-learn for minDist=0.5, spread=1.0', () => {
     const { a, b } = findAB(0.5, 1.0);
-    expect(a).toBeCloseTo(0.583030, 4);
+    expect(a).toBeCloseTo(0.58303, 4);
     expect(b).toBeCloseTo(1.334167, 4);
   });
 

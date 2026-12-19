@@ -48,15 +48,11 @@ function makeTwoClusters(
   const labels: number[] = [];
 
   for (let i = 0; i < nPerCluster; i++) {
-    vectors.push(
-      Array.from({ length: dim }, (_, d) => Math.sin(i * 1.1 + d * 0.7) * 0.4)
-    );
+    vectors.push(Array.from({ length: dim }, (_, d) => Math.sin(i * 1.1 + d * 0.7) * 0.4));
     labels.push(0);
   }
   for (let i = 0; i < nPerCluster; i++) {
-    vectors.push(
-      Array.from({ length: dim }, (_, d) => center + Math.sin(i * 1.1 + d * 0.7) * 0.4)
-    );
+    vectors.push(Array.from({ length: dim }, (_, d) => center + Math.sin(i * 1.1 + d * 0.7) * 0.4));
     labels.push(1);
   }
 
@@ -74,7 +70,7 @@ function dist2D(emb: Float32Array, i: number, j: number): number {
 
 const N_PER_CLUSTER = 12;
 const DIM = 6;
-const N_NEIGHBORS = 6;   // includes self; all within the same cluster given the large separation
+const N_NEIGHBORS = 6; // includes self; all within the same cluster given the large separation
 const N_EPOCHS = 500;
 const UMAP_PARAMS = findAB(0.1, 1.0); // umap-learn defaults minDist=0.1, spread=1.0
 
@@ -92,7 +88,7 @@ function buildEmbedding(): { embedding: Float32Array; labels: number[]; n: numbe
   const embedding = new Float32Array(n * 2);
   for (let i = 0; i < n; i++) {
     const cx = labels[i] === 0 ? -4.0 : 4.0;
-    embedding[i * 2]     = cx + Math.sin(i * 0.9) * 0.5;
+    embedding[i * 2] = cx + Math.sin(i * 0.9) * 0.5;
     embedding[i * 2 + 1] = Math.cos(i * 1.3) * 0.5;
   }
 
@@ -155,11 +151,14 @@ describe('UMAP end-to-end output correctness (CPU path)', () => {
       target[0] += embedding[i * 2];
       target[1] += embedding[i * 2 + 1];
     }
-    centA[0] /= N_PER_CLUSTER;  centA[1] /= N_PER_CLUSTER;
-    centB[0] /= N_PER_CLUSTER;  centB[1] /= N_PER_CLUSTER;
+    centA[0] /= N_PER_CLUSTER;
+    centA[1] /= N_PER_CLUSTER;
+    centB[0] /= N_PER_CLUSTER;
+    centB[1] /= N_PER_CLUSTER;
 
     for (let i = 0; i < n; i++) {
-      const px = embedding[i * 2], py = embedding[i * 2 + 1];
+      const px = embedding[i * 2],
+        py = embedding[i * 2 + 1];
       const dA = Math.hypot(px - centA[0], py - centA[1]);
       const dB = Math.hypot(px - centB[0], py - centB[1]);
 
@@ -174,8 +173,10 @@ describe('UMAP end-to-end output correctness (CPU path)', () => {
   });
 
   it('mean intra-cluster distance is much less than mean inter-cluster distance', () => {
-    let intraSum = 0, intraCount = 0;
-    let interSum = 0, interCount = 0;
+    let intraSum = 0,
+      intraCount = 0;
+    let interSum = 0,
+      interCount = 0;
 
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
@@ -216,7 +217,16 @@ describe('UMAP end-to-end output correctness (CPU path)', () => {
   // ── 3. epochOfNextSample initialisation ───────────────────────────────────
 
   // Two points, each other's only neighbour (k = 2 counts self).
-  const pairKnn = { indices: [[0, 1], [1, 0]], distances: [[0, 0.5], [0, 0.5]] };
+  const pairKnn = {
+    indices: [
+      [0, 1],
+      [1, 0],
+    ],
+    distances: [
+      [0, 0.5],
+      [0, 0.5],
+    ],
+  };
 
   it('edges do not fire at epoch 0 — they are deferred by epochsPerSample', () => {
     // umap-learn starts epoch_of_next_sample at epochs_per_sample (≥ 1) and
@@ -227,7 +237,7 @@ describe('UMAP end-to-end output correctness (CPU path)', () => {
     const embedding2 = new Float32Array([5, 0, -5, 0]);
     const before = new Float32Array(embedding2);
 
-    cpuSgd(embedding2, graph, eps, 2, 2, 1, UMAP_PARAMS);  // only epoch 0
+    cpuSgd(embedding2, graph, eps, 2, 2, 1, UMAP_PARAMS); // only epoch 0
 
     // Nothing should have moved — edges first fire at epoch ≥ eps (≥ 1.0).
     for (let i = 0; i < before.length; i++) {
@@ -247,7 +257,10 @@ describe('UMAP end-to-end output correctness (CPU path)', () => {
 
     let changed = false;
     for (let i = 0; i < before.length; i++) {
-      if (Math.abs(embedding2[i] - before[i]) > 1e-6) { changed = true; break; }
+      if (Math.abs(embedding2[i] - before[i]) > 1e-6) {
+        changed = true;
+        break;
+      }
     }
     expect(changed).toBe(true);
   });
@@ -264,12 +277,12 @@ describe('UMAP end-to-end output correctness (CPU path)', () => {
 
     // At x = minDist the target is 1.0 (smooth step hasn't fallen yet).
     const atMin = 1.0 / (1.0 + a * Math.pow(minDist, 2 * b));
-    expect(atMin).toBeGreaterThan(0.8);  // curve must be high at minDist
+    expect(atMin).toBeGreaterThan(0.8); // curve must be high at minDist
 
     // At x = spread the target is exp(-(spread - minDist) / spread).
     const target = Math.exp(-(spread - minDist) / spread);
     const atSpread = 1.0 / (1.0 + a * Math.pow(spread, 2 * b));
-    expect(Math.abs(atSpread - target)).toBeLessThan(0.1);  // within 0.1 of target
+    expect(Math.abs(atSpread - target)).toBeLessThan(0.1); // within 0.1 of target
 
     // Both fitted parameters must be positive.
     expect(a).toBeGreaterThan(0);

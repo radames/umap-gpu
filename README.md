@@ -2,7 +2,7 @@
 
 UMAP dimensionality reduction with WebGPU-accelerated SGD and HNSW approximate nearest neighbors.
 
-Embed millions of high-dimensional vectors into 2D in seconds — not minutes.
+UMAP in the browser. The layout runs on WebGPU, and you can step it frame by frame for real-time use. [Live demo](https://radames.github.io/umap-gpu/demo/).
 
 ## Why GPU?
 
@@ -84,7 +84,7 @@ requestAnimationFrame(frame);
 slider.oninput = () => umap.setParams({ minDist: +slider.value }); // re-layout from the current positions
 ```
 
-`fit()` / `fit_transform()` accept `{ onProgress, signal }`: aborting the signal rejects and keeps the previous model; a progress callback returning `false` stops early and keeps the partial result. `init` (`'spectral'`, `'random'` or your own positions) and `backend` (`'auto'`, `'gpu'`, `'cpu'`) are options too. Try it with `npm run dev`, which serves the demo in `examples/realtime/`.
+`fit()` / `fit_transform()` accept `{ onProgress, signal }`: aborting the signal rejects and keeps the previous model; a progress callback returning `false` stops early and keeps the partial result. `init` (`'spectral'`, `'random'` or your own positions) and `backend` (`'auto'`, `'gpu'`, `'cpu'`) are options too. Try the [live demo](https://radames.github.io/umap-gpu/demo/), or run `npm run dev` to serve it from `examples/realtime/`.
 
 ## Input formats
 
@@ -154,6 +154,7 @@ console.log(umap.activeBackend); // 'gpu' | 'cpu': what actually ran
 npm test        # Vitest unit tests
 npm run build   # TypeScript → dist/
 npm run dev     # real-time demo (examples/realtime/)
+npm run demo:build  # demo as a static site (docs/.vitepress/dist/demo/)
 npm run bench:realtime  # CPU vs GPU timings at small n
 ```
 

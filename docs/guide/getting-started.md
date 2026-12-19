@@ -100,8 +100,14 @@ The `backend` option (`'auto'`, `'gpu'`, `'cpu'`) chooses where the
 optimization runs; `'auto'` uses the GPU from 512 points. See
 [`backend`](/guide/configuration#backend).
 
-A complete demo with sliders lives in `examples/realtime/` in the repository:
-run `npm run dev` there and open the printed URL.
+### Demo
+
+The [live demo](https://radames.github.io/umap-gpu/demo/) lays out 2,000
+points in ten clusters while you watch. Move a slider and the layout carries
+on from where the points are. It runs on WebGPU when the browser has it and
+on the CPU otherwise; the page shows which one is in use.
+
+The source is in `examples/realtime/`. `npm run dev` runs it locally.
 
 ## Typed-Array Input
 

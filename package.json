@@ -32,7 +32,7 @@
     "type": "git",
     "url": "git+https://github.com/radames/umap-gpu.git"
   },
-  "homepage": "https://github.com/radames/umap-gpu#readme",
+  "homepage": "https://radames.github.io/umap-gpu/",
   "scripts": {
     "build": "vite build && tsc",
     "dev": "vite",
@@ -40,6 +40,7 @@
     "bench": "npx vitest run --config vitest.bench.config.ts benchmark/index.ts",
     "bench:realtime": "npx vitest run --config vitest.bench.config.ts benchmark/realtime.ts",
     "prepublishOnly": "npm test && npm run build",
+    "demo:build": "vite build --mode demo",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
     "docs:generate": "bun run build && bunx api-extractor run && bun run docs:build",

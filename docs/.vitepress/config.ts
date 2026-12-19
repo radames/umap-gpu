@@ -2,7 +2,10 @@ import { defineConfig } from 'vitepress';
 import llmstxt from 'vitepress-plugin-llms';
 
 export default defineConfig({
+  // Served from https://radames.github.io/umap-gpu/ (see .github/workflows/pages.yml).
+  base: '/umap-gpu/',
   title: 'umap-gpu',
+  head: [['link', { rel: 'icon', href: 'data:,' }]],
   description: 'UMAP with WebGPU-accelerated SGD and HNSW approximate nearest neighbors.',
   vite: {
     plugins: [llmstxt()],
@@ -11,6 +14,9 @@ export default defineConfig({
     nav: [
       { text: 'Guide', link: '/guide/getting-started' },
       { text: 'API', link: '/guide/api' },
+      // A static page next to the docs, not a VitePress route: `_self` makes the
+      // link a full page load (the base is prepended).
+      { text: 'Demo', link: '/demo/', target: '_self', noIcon: true },
     ],
     sidebar: [
       {

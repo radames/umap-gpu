@@ -1,6 +1,6 @@
 # Browser Support
 
-umap-gpu works in any modern JavaScript environment. The WebGPU acceleration layer is automatically enabled when available; otherwise the library falls back to a pure CPU implementation with identical output.
+umap-gpu works in any modern JavaScript environment. The WebGPU acceleration layer is automatically enabled when available; otherwise the library falls back to a pure CPU implementation of the same algorithm.
 
 ## WebGPU Support
 
@@ -22,7 +22,7 @@ umap-gpu works in any modern JavaScript environment. The WebGPU acceleration lay
 | Bun 1.0+ | ✅ |
 | Deno | ✅ |
 
-The CPU fallback is always available and produces bit-for-bit identical embeddings to the GPU path (given the same random seed).
+The CPU fallback is always available. It is a port of umap-learn's sequential SGD, where each edge update sees the positions left by the previous one. The GPU path computes all of an epoch's updates from the same positions and applies them together, so the two paths do not produce identical coordinates, even with the same `seed`. Both are tested against umap-learn for embedding quality (trustworthiness and k-NN preservation), and both are deterministic for a given `seed` on a given backend. `transform()` always runs on the CPU.
 
 ## WASM (HNSW)
 

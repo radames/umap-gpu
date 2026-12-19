@@ -130,12 +130,24 @@ function setParams(opts: Parameters<UMAP['setParams']>[0]): void {
   }
 }
 
+const SLOW_READ_MS = 30;
+const SLOW_READ_EVERY = 4;
+let sinceRead = 0;
+let readMs = 0;
+
 async function advance(model: UMAP): Promise<void> {
   const t0 = performance.now();
   try {
     await model.step(value('epochsPerFrame'));
-    // A GPU→CPU readback while the run is in progress: once per frame.
-    embedding = await model.getEmbedding();
+    // A GPU→CPU readback while the run is in progress. It costs a few
+    // milliseconds in Chrome and Safari but about 100 ms in Firefox, so when
+    // it is slow, read back only every few frames and keep stepping between.
+    if (model.isFinished || ++sinceRead >= (readMs > SLOW_READ_MS ? SLOW_READ_EVERY : 1)) {
+      sinceRead = 0;
+      const t1 = performance.now();
+      embedding = await model.getEmbedding();
+      if (!model.isFinished) readMs = performance.now() - t1;
+    }
   } catch (err) {
     showError(err);
     stalled = true;
@@ -216,7 +228,8 @@ function showStatus(): void {
       `epoch: ${umap.epoch} / ${umap.totalEpochs}${umap.isFinished ? ' (done)' : ''}`,
       `points: ${labels.length.toLocaleString()} × ${DIM}D (k-NN up to ${MAX_NEIGHBORS})`,
       `init (k-NN + graph + spectral): ${initMs.toFixed(0)} ms`,
-      `step + readback: ${frameMs.toFixed(1)} ms`,
+      `step + readback: ${frameMs.toFixed(1)} ms` +
+        (readMs > SLOW_READ_MS ? ` (reading every ${SLOW_READ_EVERY} frames)` : ''),
       `display: ${fps.toFixed(0)} fps`
     );
   }

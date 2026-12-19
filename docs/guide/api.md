@@ -262,9 +262,12 @@ rebuilds what it invalidated and starts a new run (`epoch` restarts at 0 and
 `totalEpochs` refers to the new run). Once the run has finished, `step()` is
 a no-op that returns `totalEpochs`.
 
-On the GPU, `step()` waits for the GPU to finish its epochs (one
-`onSubmittedWorkDone` per call, plus one every 50 epochs for large steps) but
-does not read the positions back; call `getEmbedding()` when you need them.
+On the GPU, `step()` submits its epochs and returns without waiting for the
+GPU to finish them (it waits once every 50 submitted epochs, so the backlog
+stays bounded) and does not read the positions back; call `getEmbedding()`
+when you need them. A readback costs a round trip, which is a few
+milliseconds in Chrome and Safari but about 100 ms in Firefox, so in an
+animation loop read back every few frames when it is slow.
 When the run completes, the final embedding is read back into
 `this.embedding` and the run's GPU buffers are released. If an epoch fails,
 the run's GPU buffers are released, `step()` rejects, and the next `step()`

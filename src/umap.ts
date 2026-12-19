@@ -44,15 +44,15 @@ export interface UMAPOptions {
   minDist?: number;
   /** Spread of the embedding (default: 1.0) */
   spread?: number;
-  /** Initial SGD learning rate; must be >= 0 (default: 1.0) */
+  /** Initial SGD learning rate; must not be negative (default: 1.0) */
   learningRate?: number;
-  /** Weight of the repulsive (negative-sample) steps; must be >= 0 (default: 1.0) */
+  /** Weight of the repulsive (negative-sample) steps; must not be negative (default: 1.0) */
   repulsionStrength?: number;
-  /** Negative samples per positive edge sample; must be >= 0 (default: 5) */
+  /** Negative samples per positive edge sample; must not be negative (default: 5) */
   negativeSampleRate?: number;
   /**
    * Number of nearest neighbors assumed to be fully connected (membership 1);
-   * may be fractional; must be >= 0 (default: 1.0)
+   * may be fractional; must not be negative (default: 1.0)
    */
   localConnectivity?: number;
   /**

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>umap-gpu k-NN bench</title>
+    <style>
+      body {
+        font:
+          14px/1.4 system-ui,
+          sans-serif;
+        margin: 2em;
+      }
+      pre {
+        font-size: 13px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Exact k-NN: GPU vs CPU</h1>
+    <p>
+      Times the library's exact k-NN search on random Gaussian blobs (the real-time demo's data).
+      Served by <code>npm run dev</code> at <code>/knn-bench.html</code>; not part of the demo build
+      or the npm package.
+    </p>
+    <button id="run">Run</button>
+    <pre id="log"></pre>
+    <script type="module" src="./knn-bench.ts"></script>
+  </body>
+</html>

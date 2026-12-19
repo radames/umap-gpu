@@ -19,11 +19,6 @@ interface UMAPOptions {
   backend?: 'auto' | 'gpu' | 'cpu';
   seed?: number;
   debug?: boolean;
-  hnsw?: {
-    M?: number;
-    efConstruction?: number;
-    efSearch?: number;
-  };
 }
 ```
 
@@ -92,13 +87,11 @@ the graph from the first `nNeighbors` columns of the cached neighbor lists
 instead of searching again. Raising `nNeighbors` above it triggers a new
 search. Must be an integer `>= 2`; values below `nNeighbors` are ignored.
 
-Each point's neighbor list is sorted by distance, so with an exact search the
-first `k` columns of a wider search are exactly a `k`-neighbor search, and the
-resulting graph and embedding are identical. With HNSW (approximate), a wider
-search uses a larger candidate list (`ef = max(efSearch, k)`), so its first `k`
-columns can only be as good or better than a direct `k` search: results can
-differ slightly from a fit with `maxNeighbors` unset. The search costs more
-for larger `maxNeighbors`.
+The search is exact and each point's neighbor list is sorted by distance (ties
+by index), so the first `k` columns of a wider search are exactly a
+`k`-neighbor search: the graph and embedding are identical to a fit with
+`maxNeighbors` unset. A larger `maxNeighbors` costs little extra search time
+(the distances are computed either way) and `n × maxNeighbors` memory.
 
 ### `init`
 
@@ -127,18 +120,25 @@ After `setParams()`, the next layout run starts from the current embedding
 - **Type**: `'auto' | 'gpu' | 'cpu'`
 - **Default**: `'auto'`
 
-Which SGD implementation optimizes the layout:
+Where the [nearest-neighbor search](#nearest-neighbors) and the SGD
+optimization run:
 
 - `'auto'`: the GPU when WebGPU is available (`navigator.gpu` exists) and the
-  dataset has at least **512 points**, otherwise the CPU. If the GPU fails
-  (at start or mid-run), the run continues on the CPU with a console warning.
+  work is large enough, otherwise the CPU. The SGD uses the GPU from
+  **512 points**; the k-NN search from **5 × 10⁷** distance terms
+  (`n² · dim / 2`, about 1,800 points at 32 dimensions or 510 at 384; see
+  [Nearest neighbors](#nearest-neighbors)). If the GPU fails (at start,
+  mid-run, or for a dataset beyond the device's buffer limits), that stage
+  continues on the CPU with a console warning.
 - `'gpu'`: always WebGPU; the fit rejects if WebGPU is unavailable or fails.
 - `'cpu'`: never touches the GPU.
 
-`UMAP.activeBackend` reports which one is running. `transform()` always runs
-on the CPU.
+`UMAP.activeBackend` reports where the SGD is running; with `debug: true`
+the console also says where the k-NN ran. `transform()` searches its
+neighbors with the same rule (`m × n × dim` terms for `m` new points) and
+always optimizes on the CPU.
 
-The 512-point threshold is a heuristic, not a measured crossover for your
+The SGD's 512-point threshold is a heuristic, not a measured crossover for your
 hardware. Measured with `npm run bench:realtime` (and the same code in
 headless Chrome 159) on one Apple-silicon Mac, 16-dimensional clustered data,
 `nNeighbors = 15`:
@@ -163,6 +163,50 @@ hundred points the CPU costs only a few milliseconds per frame. Note that the
 CPU optimizer runs on the main thread: at a few thousand points a CPU frame
 no longer fits in a 60 fps budget. Set `backend` explicitly when you know your
 target hardware.
+
+## Nearest neighbors
+
+The k-NN search is exact (Euclidean brute force): every pair of points is
+compared, so there is no index to tune and no approximation. umap-learn is
+exact below 4,096 points and uses approximate NN-descent above, so on larger
+datasets this graph can differ slightly from (and is at least as accurate as)
+umap-learn's. Data is processed as float32. The GPU accumulates squared
+distances in float32 and the CPU in float64, so the two can order two
+nearly equidistant neighbors differently.
+
+The cost is `O(n² · dim)`. Time for the search alone, `nNeighbors = 50`,
+clustered data, median of warm runs, on an Apple M1 Pro (16 GB, macOS) that
+was also running other work (so treat these as rough). WebKit is Playwright's
+build of Safari's engine; `—` was not measured.
+
+| Points × dim | Chrome 159 GPU | Chrome CPU | Firefox 162 GPU | Firefox CPU | WebKit GPU | WebKit CPU |
+| -----------: | -------------: | ---------: | --------------: | ----------: | ---------: | ---------: |
+|     500 × 32 |           8 ms |      15 ms |          100 ms |       15 ms |       6 ms |       9 ms |
+|   1,000 × 32 |          12 ms |      50 ms |          100 ms |       43 ms |       8 ms |      25 ms |
+|   2,000 × 32 |          18 ms |     157 ms |          151 ms |      283 ms |      15 ms |      82 ms |
+|   5,000 × 32 |          38 ms |      1.6 s |          107 ms |       1.5 s |      31 ms |     458 ms |
+|  10,000 × 32 |         110 ms |      5.9 s |          108 ms |       5.2 s |      67 ms |      1.6 s |
+|    500 × 384 |          55 ms |     124 ms |          100 ms |      113 ms |      11 ms |      30 ms |
+|  2,000 × 384 |          55 ms |      2.2 s |          109 ms |       1.8 s |      35 ms |     486 ms |
+|  5,000 × 384 |         172 ms |     13.4 s |          219 ms |      11.4 s |     112 ms |      3.0 s |
+| 10,000 × 384 |         480 ms |     46.9 s |               — |           — |          — |          — |
+
+Firefox pays about 100 ms per GPU readback, which sets its floor; the
+`'auto'` threshold is near where that floor meets the CPU time. Below it,
+Chrome and WebKit would save only tens of milliseconds on the GPU, less than
+the first device request and shader compilation (up to about 140 ms on the
+first call). Time `examples/realtime/knn-bench.html` (`npm run dev`) on your
+own hardware.
+
+The CPU search is practical up to a few thousand points at hundreds of
+dimensions, or around ten thousand at tens of dimensions; it runs on the main
+thread but yields every 50 ms. Beyond that, use WebGPU. The GPU search needs
+the training data (`n × dim` float32, rounded up to a multiple of 16 values
+per row) and the neighbor lists (`n × maxNeighbors`, 8 bytes each) to fit
+within the device's storage-buffer limit (often 128 MiB to 4 GiB); otherwise
+`'auto'` falls back to the CPU and `'gpu'` rejects with the sizes involved.
+Values whose squared distances would overflow float32 are handled the same
+way.
 
 ## Advanced Options
 
@@ -203,31 +247,6 @@ How many nearest neighbors each point is assumed to be fully connected to (membe
 
 How the two directed neighbor graphs (i → j and j → i) are combined: `1` is a fuzzy union, `0` a fuzzy intersection, and values in between interpolate. Must be in `[0, 1]`.
 
-## HNSW Options
-
-Passed as a nested object under the `hnsw` key. These control the performance/accuracy trade-off of the k-NN graph construction stage.
-
-### `hnsw.M`
-
-- **Type**: `number`
-- **Default**: `16`
-
-The number of bidirectional links created for every new element in the HNSW graph. Higher values improve recall at the cost of memory and build time.
-
-### `hnsw.efConstruction`
-
-- **Type**: `number`
-- **Default**: `200`
-
-The size of the dynamic candidate list used during HNSW graph construction. Higher values build a more accurate index but take longer.
-
-### `hnsw.efSearch`
-
-- **Type**: `number`
-- **Default**: `50`
-
-The size of the dynamic candidate list used at query time. Increase this to improve recall at the cost of slower queries.
-
 ## Changing Options After a Fit
 
 `UMAP.setParams()` takes the same options and recomputes only what depends
@@ -235,7 +254,7 @@ on them: layout options (`minDist`, `spread`, `learningRate`,
 `repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`,
 `backend`, `init`) re-run the layout; `nNeighbors` (up to `maxNeighbors`),
 `localConnectivity` and `setOpMixRatio` also rebuild the fuzzy graph from the
-cached k-NN; a larger `nNeighbors` or new `hnsw` options search again. See
+cached k-NN; a larger `nNeighbors` searches again. See
 [`setParams()`](/guide/api#setparams-opts).
 
 ## Example: Full Configuration
@@ -249,11 +268,8 @@ const umap = new UMAP({
   nEpochs: 300, // custom epoch count
   minDist: 0.05, // tighter clusters
   spread: 1.0,
-  hnsw: {
-    M: 16,
-    efConstruction: 200,
-    efSearch: 50,
-  },
+  maxNeighbors: 50, // search once for up to 50 neighbors
+  backend: 'auto', // k-NN and SGD on WebGPU when worthwhile
 });
 
 // Functional API accepts the same options:

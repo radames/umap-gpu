@@ -5,10 +5,14 @@ import { isWebGPUAvailable } from './gpu/device.js';
 import type { FuzzyGraph } from './fuzzy-set.js';
 
 /**
- * Which SGD implementation to use. `'auto'` picks the GPU when WebGPU is
- * available and the dataset has at least `AUTO_GPU_MIN_POINTS` points, and
- * falls back to the CPU if the GPU fails; `'gpu'` requires WebGPU and throws
- * if it can't be used; `'cpu'` never touches the GPU.
+ * Where the k-NN search and the SGD optimization run:
+ * - `'auto'` (default) picks the GPU for each stage when WebGPU is available
+ *   and the work is large enough to pay for it (k-NN: about 50 million
+ *   multiply-adds, e.g. 2,000 points of 32 dimensions; SGD: 512 points), and
+ *   falls back to the CPU, with a console warning, if the GPU fails or the
+ *   data does not fit its buffer limits;
+ * - `'gpu'` requires WebGPU for both stages and throws if it can't be used;
+ * - `'cpu'` never touches the GPU.
  */
 export type UMAPBackend = 'auto' | 'gpu' | 'cpu';
 

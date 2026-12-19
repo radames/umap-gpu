@@ -55,7 +55,7 @@ console.log(umap.embedding); // Float32Array [nTrain × 2]
 const projected = await umap.transform(newVectors);
 // Float32Array [nNew × 2]
 
-// Free the WASM k-NN index when you no longer need transform()
+// Release the cached training data and graph when you no longer need transform()
 umap.dispose();
 ```
 
@@ -63,7 +63,7 @@ umap.dispose();
 
 For small datasets (hundreds to a few thousand points) you can animate the
 optimization and re-lay out the data instantly when a parameter changes.
-`initializeFit()` computes the k-NN, graph and initial positions; `step()`
+`initializeFit()` computes the exact k-NN, graph and initial positions; `step()`
 advances the layout a few epochs at a time; `getEmbedding()` reads the
 current positions:
 

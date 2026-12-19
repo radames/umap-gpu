@@ -1,25 +1,15 @@
 /**
  * Real-time API on the WebGPU path: bit-reproducibility of seeded GPU runs
  * (fit and step loops), per-device pipeline cache, GPU buffer release, and
- * forcing each backend.
+ * forcing each backend. With backend 'gpu' the k-NN search runs on the GPU too.
  *
  * Skipped when WebGPU is unavailable (the `webgpu` package or a driver is
  * missing). navigator.gpu is installed in this worker only, in beforeAll.
  */
-import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-
-vi.mock('../hnsw-knn', async () => {
-  const { exactKnn } = await import('./test-helpers');
-  return {
-    computeKNNWithIndex: vi.fn(async (vectors: ArrayLike<number>[], k: number) => ({
-      knn: exactKnn(vectors, k),
-      index: { searchKnn: vi.fn(), dispose: vi.fn() },
-    })),
-  };
-});
 
 import { UMAP } from '../umap';
 import { getGPUDevice } from '../gpu/device';
@@ -89,11 +79,11 @@ describe.skipIf(!webGPUAvailable)('real-time API on WebGPU', () => {
     buffers.length = 0;
   });
 
-  it('compiles the SGD pipelines once per device and reuses them across fits', async () => {
+  it('compiles the k-NN and SGD pipelines once per device and reuses them across fits', async () => {
     const opts = { seed: 1, nNeighbors: 10, nEpochs: 20, backend: 'gpu' as const };
     await new UMAP(opts).fit(data);
     const afterFirst = pipelinesCreated;
-    expect(afterFirst).toBe(2);
+    expect(afterFirst).toBe(3); // k-NN, SGD, apply-forces
     const second = new UMAP(opts);
     await second.fit(data);
     expect(second.activeBackend).toBe('gpu');
@@ -113,6 +103,14 @@ describe.skipIf(!webGPUAvailable)('real-time API on WebGPU', () => {
       await stepToEnd(umap, chunk);
       expect(arr(umap.embedding)).toEqual(arr(a));
     }
+  });
+
+  it('the k-NN stage keeps no GPU buffer', async () => {
+    const umap = new UMAP({ seed: 1, nNeighbors: 10, nEpochs: 20, backend: 'gpu' });
+    await umap.fit(data);
+    expect(live()).toBe(0);
+    await umap.transform(data.slice(0, 5));
+    expect(live()).toBe(0);
   });
 
   it('releases every GPU buffer when a fit completes', async () => {

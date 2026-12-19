@@ -4,14 +4,14 @@ umap-gpu works in any modern JavaScript environment. The WebGPU acceleration lay
 
 ## WebGPU Support
 
-| Browser / Runtime | WebGPU SGD | Notes                           |
-| ----------------- | ---------- | ------------------------------- |
-| Chrome 113+       | ✅         | Stable since May 2023           |
-| Edge 113+         | ✅         | Same Chromium base              |
-| Safari 18+        | ✅         | macOS Sequoia / iOS 18          |
-| Firefox           | ⏳         | Behind a flag, not yet stable   |
-| Node.js           | ❌         | No GPU path (CPU fallback used) |
-| Bun               | ❌         | No GPU path (CPU fallback used) |
+| Browser / Runtime | WebGPU k-NN and SGD | Notes                           |
+| ----------------- | ------------------- | ------------------------------- |
+| Chrome 113+       | ✅                  | Stable since May 2023           |
+| Edge 113+         | ✅                  | Same Chromium base              |
+| Safari 18+        | ✅                  | macOS Sequoia / iOS 18          |
+| Firefox           | ⏳                  | Behind a flag, not yet stable   |
+| Node.js           | ❌                  | No GPU path (CPU fallback used) |
+| Bun               | ❌                  | No GPU path (CPU fallback used) |
 
 ## CPU Fallback
 
@@ -22,11 +22,9 @@ umap-gpu works in any modern JavaScript environment. The WebGPU acceleration lay
 | Bun 1.0+           | ✅        |
 | Deno               | ✅        |
 
-The CPU fallback is always available. It is a port of umap-learn's sequential SGD, where each edge update sees the positions left by the previous one. The GPU path computes all of an epoch's updates from the same positions and applies them together, so the two paths do not produce identical coordinates, even with the same `seed`. Both are tested against umap-learn for embedding quality (trustworthiness and k-NN preservation), and both are deterministic for a given `seed` on a given backend. `transform()` always runs on the CPU.
+The CPU fallback is always available. Its k-NN search computes the same exact neighbors as the GPU (see [Nearest neighbors](/guide/configuration#nearest-neighbors) for how long it takes). Its SGD is a port of umap-learn's sequential SGD, where each edge update sees the positions left by the previous one. The GPU path computes all of an epoch's updates from the same positions and applies them together, so the two paths do not produce identical coordinates, even with the same `seed`. Both are tested against umap-learn for embedding quality (trustworthiness and k-NN preservation), and both are deterministic for a given `seed` on a given backend. `transform()` always optimizes on the CPU; its neighbor search follows `backend`.
 
-## WASM (HNSW)
-
-The k-NN graph is built with **hnswlib-wasm**, which requires WebAssembly support. All modern browsers and server runtimes support WASM.
+There is no WebAssembly dependency.
 
 ## Checking at Runtime
 

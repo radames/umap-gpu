@@ -1,48 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// Mock hnswlib-wasm (WASM is unavailable in Node) and the computeKNNWithIndex
-// wrapper so we can test the UMAP class with a synthetic k-NN result.
-vi.mock('../hnsw-knn', () => {
-  const fakeIndex = {
-    searchKnn: (queryVectors: number[][], nNeighbors: number) => {
-      // Return the first nNeighbors training indices (index 0…k-1) for every
-      // query point, with distances proportional to the query-point index.
-      const n = queryVectors.length;
-      const indices: number[][] = [];
-      const distances: number[][] = [];
-      for (let i = 0; i < n; i++) {
-        indices.push(Array.from({ length: nNeighbors }, (_, j) => j));
-        distances.push(Array.from({ length: nNeighbors }, (_, j) => (j + 1) * 0.1));
-      }
-      return { indices, distances };
-    },
-  };
-
-  // Like the real wrapper: column 0 is the point itself at distance 0,
-  // followed by the lowest-indexed other points.
-  const fakeKNNResult = (n: number, nNeighbors: number) => ({
-    indices: Array.from({ length: n }, (_, i) => [
-      i,
-      ...Array.from({ length: n }, (_, j) => j)
-        .filter((j) => j !== i)
-        .slice(0, nNeighbors - 1),
-    ]),
-    distances: Array.from({ length: n }, () =>
-      Array.from({ length: nNeighbors }, (_, j) => j * 0.1)
-    ),
-  });
-
-  return {
-    computeKNN: vi.fn(async (vectors: number[][], nNeighbors: number) =>
-      fakeKNNResult(vectors.length, nNeighbors)
-    ),
-    computeKNNWithIndex: vi.fn(async (vectors: number[][], nNeighbors: number) => ({
-      knn: fakeKNNResult(vectors.length, nNeighbors),
-      index: fakeIndex,
-    })),
-  };
-});
-
+// The k-NN stage is the real exact search (CPU: no WebGPU is installed here).
 import { UMAP } from '../umap';
 
 function makeVectors(n: number, dim: number): number[][] {

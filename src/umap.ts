@@ -1,11 +1,11 @@
-import { computeKNNWithIndex } from './hnsw-knn.js';
-import type { HNSWSearchableIndex, KNNResult } from './hnsw-knn.js';
+import { computeKnn, flattenRows, listRows, rowViews } from './knn.js';
+import type { KnnLists } from './knn.js';
 import { computeFuzzySimplicialSet, computeTransformFuzzyWeights } from './fuzzy-set.js';
 import { cpuSgdTransform } from './fallback/cpu-sgd.js';
 import { makeRng } from './rng.js';
 import { spectralInit } from './spectral-init.js';
 import { normalizeInput } from './input.js';
-import type { UMAPInput, VectorRows } from './input.js';
+import type { UMAPInput } from './input.js';
 import type { FuzzyGraph } from './fuzzy-set.js';
 import { LayoutRun } from './layout-run.js';
 import type { UMAPBackend } from './layout-run.js';
@@ -64,12 +64,11 @@ export interface UMAPOptions {
   /** Initial embedding (default: `'spectral'`). See {@link UMAPInit}. */
   init?: UMAPInit;
   /**
-   * SGD backend (default: `'auto'`). See {@link UMAPBackend}. `transform()`
-   * always runs on the CPU.
+   * Where the k-NN search and the SGD run (default: `'auto'`). See
+   * {@link UMAPBackend}. The optimization in `transform()` always runs on the
+   * CPU; its k-NN search follows this option.
    */
   backend?: UMAPBackend;
-  /** HNSW index parameters */
-  hnsw?: { M?: number; efConstruction?: number; efSearch?: number };
   /** Enable timing instrumentation via console.time/timeEnd (default: false) */
   debug?: boolean;
   /** Random seed for reproducible results. When omitted, Math.random() is used. */
@@ -97,10 +96,11 @@ export interface FitOptions {
   /**
    * Cancels the fit. An aborted fit rejects with `signal.reason` (an
    * `AbortError` `DOMException` by default) and leaves the model exactly as it
-   * was before the call. The signal is checked before the k-NN search, after
-   * it, and between optimization chunks (every epoch on the CPU, every 10 on
-   * the GPU); the CPU path yields to the event loop about every 16 ms so an
-   * abort triggered from a timer or UI event is seen.
+   * was before the call. The signal is checked before the k-NN search, during
+   * it on the CPU (about every 50 ms), after it, and between optimization
+   * chunks (every epoch on the CPU, every 10 on the GPU); the CPU paths yield
+   * to the event loop between checks so that an abort triggered from a timer
+   * or UI event is seen.
    */
   signal?: AbortSignal;
 }
@@ -109,9 +109,10 @@ export interface FitOptions {
  * Fit UMAP to the given high-dimensional vectors and return a low-dimensional embedding.
  *
  * Pipeline:
- * 1. HNSW k-nearest neighbor search (O(n log n) via hnswlib-wasm)
+ * 1. Exact k-nearest-neighbor search (brute force on WebGPU, with CPU fallback)
  * 2. Fuzzy simplicial set construction (graph weights)
- * 3. SGD optimization (WebGPU accelerated, with CPU fallback)
+ * 3. Spectral initialisation
+ * 4. SGD optimization (WebGPU accelerated, with CPU fallback)
  *
  * The third argument is either a progress callback or {@link FitOptions}.
  */
@@ -124,7 +125,7 @@ export async function fit(
   try {
     return await model.fit_transform(vectors, onProgress);
   } finally {
-    // The model is discarded: free its WASM index now instead of leaking it.
+    // The model is discarded: release its cached stages now.
     model.dispose();
   }
 }
@@ -247,7 +248,6 @@ interface Params {
   setOpMixRatio: number;
   init: UMAPInit;
   backend: UMAPBackend;
-  hnsw: { M: number; efConstruction: number; efSearch: number };
   debug: boolean;
 }
 
@@ -269,11 +269,6 @@ function resolveParams(opts: UMAPOptions): Params {
     setOpMixRatio: opts.setOpMixRatio ?? 1.0,
     init: opts.init ?? 'spectral',
     backend: opts.backend ?? 'auto',
-    hnsw: {
-      M: opts.hnsw?.M ?? 16,
-      efConstruction: opts.hnsw?.efConstruction ?? 200,
-      efSearch: opts.hnsw?.efSearch ?? 50,
-    },
     debug: opts.debug ?? false,
   };
   if (!Number.isInteger(p.nComponents) || p.nComponents < 1) {
@@ -328,11 +323,6 @@ function resolveParams(opts: UMAPOptions): Params {
   return p;
 }
 
-/** Everything the k-NN search result depends on, besides the data. */
-function hnswKey(p: Params): string {
-  return `${p.hnsw.M}/${p.hnsw.efConstruction}/${p.hnsw.efSearch}`;
-}
-
 /** Every option the layout (initialisation + SGD) depends on, besides the graph. */
 function layoutKey(p: Params): string {
   return JSON.stringify([
@@ -347,16 +337,20 @@ function layoutKey(p: Params): string {
   ]);
 }
 
-/** Cached k-NN stage: the data, its neighbor lists and the HNSW index. */
+/**
+ * Cached k-NN stage: a float32 copy of the training data (searched again by
+ * `transform()` and by a wider k-NN) and its exact neighbor lists.
+ */
 interface KnnStage {
-  data: VectorRows;
+  /** Row-major `n × dim` copy of the data. */
+  data: Float32Array;
+  /** Row views of `data`. */
+  rows: Float32Array[];
   n: number;
   dim: number;
   /** Neighbor count computed (self included, clamped to n - 1). */
   k: number;
-  hnswKey: string;
-  knn: KNNResult;
-  index: HNSWSearchableIndex;
+  knn: KnnLists;
 }
 
 /** Cached fuzzy-graph stage (unpruned: pruning depends on nEpochs). */
@@ -500,11 +494,13 @@ export class UMAP {
    * `initializeFit()` or `transform()`:
    *
    * - `minDist`, `spread`, `learningRate`, `repulsionStrength`,
-   *   `negativeSampleRate`, `nEpochs`, `nComponents`, `backend` → layout only;
+   *   `negativeSampleRate`, `nEpochs`, `nComponents`, `backend` → layout only
+   *   (the k-NN search is exact, so its result does not depend on the
+   *   backend; a new search, if one is needed, uses the new backend);
    * - `nNeighbors` (up to the neighbor count already searched, see
    *   `maxNeighbors`), `localConnectivity`, `setOpMixRatio` → graph + layout;
-   * - `nNeighbors` above it, `maxNeighbors` above it when nNeighbors needs it,
-   *   or `hnsw` → k-NN + graph + layout;
+   * - `nNeighbors` above it, or `maxNeighbors` above it when nNeighbors needs
+   *   it → k-NN + graph + layout;
    * - `seed` restarts the random stream; `debug` takes effect immediately.
    *
    * A re-run layout starts from the current embedding (a warm start), so
@@ -560,8 +556,8 @@ export class UMAP {
 
   /**
    * Train UMAP on `vectors`: k-NN search, fuzzy graph, initialisation and all
-   * SGD epochs. Stores the result in `this.embedding` and retains the HNSW
-   * index so that transform() can project new points later.
+   * SGD epochs. Stores the result in `this.embedding` and keeps a copy of the
+   * training data so that transform() can project new points later.
    * Returns `this` for chaining.
    *
    * Always recomputes every stage from `vectors`. To re-lay out the same data
@@ -579,7 +575,7 @@ export class UMAP {
     await this._exclusive(async () => {
       throwIfAborted(signal);
       const p = this._params;
-      const knn = await this._newKnnStage(vectors, 'UMAP.fit()', p);
+      const knn = await this._newKnnStage(vectors, 'UMAP.fit()', p, signal);
       let layout: LayoutStage | null = null;
       try {
         throwIfAborted(signal);
@@ -594,7 +590,6 @@ export class UMAP {
         this._commit(knn, graph, layout, result, p);
       } catch (err) {
         layout?.run.end();
-        knn.index.dispose?.();
         throw err;
       }
     });
@@ -630,7 +625,6 @@ export class UMAP {
         this._commit(knn, graph, layout, layout.initial, p);
       } catch (err) {
         layout?.run.end();
-        knn.index.dispose?.();
         throw err;
       }
       return layout.run.nEpochs;
@@ -707,6 +701,10 @@ export class UMAP {
    * optimised. Returns a Float32Array of shape [vectors.length × nComponents].
    * Uses the options the current training embedding was laid out with.
    *
+   * The new points' neighbors are found by exact search among the training
+   * points, on the backend of those options (`'auto'`: the GPU for large
+   * batches, see {@link UMAPBackend}); the optimization runs on the CPU.
+   *
    * @param normalize - When `true`, min-max normalise each dimension of the
    *   returned embedding to [0, 1].  The stored training embedding is never
    *   mutated.  Defaults to `false`.
@@ -721,7 +719,7 @@ export class UMAP {
       throw new Error('UMAP.transform(): the model was disposed; call fit() again first');
     }
 
-    const { rows: data, n: nNew } = normalizeInput(vectors, 'UMAP.transform()', knnStage.dim);
+    const { rows, n: nNew } = normalizeInput(vectors, 'UMAP.transform()', knnStage.dim);
     const p = layout.params;
     const k = layout.graph.k;
     const nc = p.nComponents;
@@ -732,10 +730,23 @@ export class UMAP {
       p.nEpochs === undefined ? (nNew <= 10_000 ? 100 : 30) : Math.floor(p.nEpochs / 3);
 
     // 1. Find neighbors of new points inside the training set
-    const knn = knnStage.index.searchKnn(data, k);
+    if (p.debug) console.time('knn');
+    const knn = await computeKnn({
+      train: knnStage.data,
+      n: nTrain,
+      dim: knnStage.dim,
+      k,
+      queries: flattenRows(rows, knnStage.dim),
+      backend: p.backend,
+    });
+    if (p.debug) {
+      console.timeEnd('knn');
+      console.log(`UMAP: transform k-NN ran on the ${knn.backend.toUpperCase()}`);
+    }
+    const { indices, distances } = listRows(knn, k);
 
     // 2. Build bipartite fuzzy-weight graph (new → training, no symmetrization)
-    const graph = computeTransformFuzzyWeights(knn.indices, knn.distances, k, p.localConnectivity);
+    const graph = computeTransformFuzzyWeights(indices, distances, k, p.localConnectivity);
 
     // 3. Initialize (umap-learn's init_graph_transform): a point with a
     //    weight-1 neighbor starts on it (the lowest such training index);
@@ -819,17 +830,16 @@ export class UMAP {
   }
 
   /**
-   * Release the HNSW index (WASM memory, which the garbage collector does not
-   * reclaim), any GPU buffers of a layout run in progress, and the cached
-   * k-NN and graph. `embedding` is kept; transform() and step() throw until
-   * fit() or initializeFit(vectors) is called again. A step() that is waiting
-   * on the GPU when dispose() is called rejects.
+   * Release any GPU buffers of a layout run in progress and drop the cached
+   * training data, k-NN lists and graph (the k-NN search keeps no GPU
+   * buffers between calls). `embedding` is kept; transform() and step() throw
+   * until fit() or initializeFit(vectors) is called again. A step() that is
+   * waiting on the GPU when dispose() is called rejects.
    */
   dispose(): void {
     this._layoutStage?.run.end();
     this._layoutStage = null;
     this._graphStage = null;
-    this._knnStage?.index.dispose?.();
     this._knnStage = null;
   }
 
@@ -847,7 +857,7 @@ export class UMAP {
 
   private _knnValid(p: Params): boolean {
     const s = this._knnStage;
-    return !!s && s.hnswKey === hnswKey(p) && Math.min(p.nNeighbors, s.n - 1) <= s.k;
+    return !!s && Math.min(p.nNeighbors, s.n - 1) <= s.k;
   }
 
   private _graphValid(p: Params, knn: KnnStage): boolean {
@@ -867,39 +877,48 @@ export class UMAP {
   }
 
   /** Validate `vectors` and run the k-NN search on them. */
-  private async _newKnnStage(vectors: UMAPInput, what: string, p: Params): Promise<KnnStage> {
+  private async _newKnnStage(
+    vectors: UMAPInput,
+    what: string,
+    p: Params,
+    signal?: AbortSignal
+  ): Promise<KnnStage> {
     const { rows, n, dim } = normalizeInput(vectors, what);
     if (n < 2) {
       throw new Error(`${what}: at least 2 points are required`);
     }
-    return this._buildKnn(rows, n, dim, p);
+    return this._buildKnn(flattenRows(rows, dim), n, dim, p, signal);
   }
 
   /**
    * k-NN at max(nNeighbors, maxNeighbors), clamped to n - 1 as umap-learn
    * truncates n_neighbors; the count includes the point itself.
    */
-  private async _buildKnn(data: VectorRows, n: number, dim: number, p: Params): Promise<KnnStage> {
+  private async _buildKnn(
+    data: Float32Array,
+    n: number,
+    dim: number,
+    p: Params,
+    signal?: AbortSignal
+  ): Promise<KnnStage> {
     const k = Math.min(p.maxNeighbors, n - 1);
     if (p.debug) console.time('knn');
-    const { knn, index } = await computeKNNWithIndex(data, k, p.hnsw);
-    if (p.debug) console.timeEnd('knn');
-    return { data, n, dim, k, hnswKey: hnswKey(p), knn, index };
+    const knn = await computeKnn({ train: data, n, dim, k, backend: p.backend, signal });
+    if (p.debug) {
+      console.timeEnd('knn');
+      console.log(`UMAP: k-NN ran on the ${knn.backend.toUpperCase()}`);
+    }
+    return { data, rows: rowViews(data, n, dim), n, dim, k, knn };
   }
 
   /**
    * Fuzzy graph from the first `k` columns of the cached neighbor lists. The
-   * lists are sorted by distance, so with an exact k-NN this is the same graph
-   * a search for exactly `k` neighbors gives (with HNSW, the wider search can
-   * only find closer neighbors).
+   * search is exact and the lists are sorted by (distance, index), so this is
+   * the graph a search for exactly `k` neighbors gives.
    */
   private _buildGraph(knn: KnnStage, p: Params): GraphStage {
     const k = Math.min(p.nNeighbors, knn.n - 1);
-    let { indices, distances } = knn.knn;
-    if (knn.k > k) {
-      indices = indices.map((row) => row.slice(0, k));
-      distances = distances.map((row) => row.slice(0, k));
-    }
+    const { indices, distances } = listRows(knn.knn, k);
     if (p.debug) console.time('fuzzy-set');
     const graph = computeFuzzySimplicialSet(
       indices,
@@ -951,7 +970,7 @@ export class UMAP {
     } else {
       // Spectral initial embedding, scaled into [0, 10].
       if (p.debug) console.time('init');
-      initial = spectralInit(pruned, n, nc, this._rng, graph.knn.data);
+      initial = spectralInit(pruned, n, nc, this._rng, graph.knn.rows);
       if (p.debug) console.timeEnd('init');
     }
 
@@ -988,24 +1007,19 @@ export class UMAP {
     const p = this._params;
     const old = this._knnStage!;
     const knn = this._knnValid(p) ? old : await this._buildKnn(old.data, old.n, old.dim, p);
-    try {
-      const graph =
-        this._graphValid(p, knn) && this._graphStage ? this._graphStage : this._buildGraph(knn, p);
-      const layout = this._layoutStage;
-      if (layout && !restart && this._layoutValid(p, graph)) return layout;
+    const graph =
+      this._graphValid(p, knn) && this._graphStage ? this._graphStage : this._buildGraph(knn, p);
+    const layout = this._layoutStage;
+    if (layout && !restart && this._layoutValid(p, graph)) return layout;
 
-      let warm: Float32Array | null = null;
-      if (!this._reinit) {
-        warm = layout && layout.run.live ? await layout.run.read() : this.embedding;
-        if (warm && warm.length !== knn.n * p.nComponents) warm = null;
-      }
-      const next = await this._startLayout(graph, p, warm);
-      this._commit(knn, graph, next, next.initial, p);
-      return next;
-    } catch (err) {
-      if (knn !== old) knn.index.dispose?.();
-      throw err;
+    let warm: Float32Array | null = null;
+    if (!this._reinit) {
+      warm = layout && layout.run.live ? await layout.run.read() : this.embedding;
+      if (warm && warm.length !== knn.n * p.nComponents) warm = null;
     }
+    const next = await this._startLayout(graph, p, warm);
+    this._commit(knn, graph, next, next.initial, p);
+    return next;
   }
 
   /** Install new stages, releasing the ones they replace. */
@@ -1016,7 +1030,6 @@ export class UMAP {
     embedding: Float32Array,
     p: Params
   ): void {
-    if (this._knnStage && this._knnStage !== knn) this._knnStage.index.dispose?.();
     if (this._layoutStage && this._layoutStage !== layout) this._layoutStage.run.end();
     if (!layout.run.live) layout.run.end();
     this._knnStage = knn;

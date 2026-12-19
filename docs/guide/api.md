@@ -42,13 +42,15 @@ const embedding = await fit(vectors, { nNeighbors: 15, minDist: 0.1 }, (epoch, t
 
 **Pipeline**
 
-1. HNSW k-nearest neighbor search (`O(n log n)` via hnswlib-wasm)
+1. Exact k-nearest neighbor search (brute force, `O(n² · dim)`; WebGPU, with
+   CPU fallback; see [Nearest neighbors](/guide/configuration#nearest-neighbors))
 2. Fuzzy simplicial set construction (graph weights)
-3. SGD optimization (WebGPU-accelerated, with CPU fallback)
+3. Spectral initialization
+4. SGD optimization (WebGPU-accelerated, with CPU fallback)
 
-The model `fit()` creates internally is disposed when it returns, so its HNSW
-index (WebAssembly memory) is freed. Use the [`UMAP`](#class-umap) class to keep
-a model for `transform()` or for real-time updates.
+The model `fit()` creates internally is disposed when it returns. Use the
+[`UMAP`](#class-umap) class to keep a model for `transform()` or for real-time
+updates.
 
 ---
 
@@ -115,29 +117,30 @@ has nothing left to do.
 readonly activeBackend: 'gpu' | 'cpu' | null
 ```
 
-The backend running the current layout: what `backend: 'auto'` resolved to,
-or `'cpu'` after a GPU failure under `'auto'`. `null` before any run.
+The backend running the current layout (the SGD): what `backend: 'auto'`
+resolved to, or `'cpu'` after a GPU failure under `'auto'`. `null` before any
+run. The k-NN search resolves `'auto'` separately, by its own size threshold
+(see [`backend`](/guide/configuration#backend)).
 
 ### Methods
 
 #### `fit(vectors, onProgress?)`
 
-Train UMAP on `vectors`. Stores the resulting embedding in `this.embedding` and retains the HNSW index for subsequent `transform()` calls.
+Train UMAP on `vectors`. Stores the resulting embedding in `this.embedding` and keeps a float32 copy of the training data for subsequent `transform()` calls.
 
 ```ts
 async fit(vectors: UMAPInput, onProgress?: ProgressCallback | FitOptions): Promise<this>
 ```
 
 Returns `this` for chaining. Calling `fit()` again recomputes every stage from
-the new data, replaces the model and frees the previous HNSW index. If the fit
-fails or is aborted, the previous model (embedding, index, cached stages)
-stays as it was. See [Progress and cancellation](#progress-and-cancellation).
+the new data and replaces the model. If the fit fails or is aborted, the
+previous model (embedding, training data, cached stages) stays as it was. See [Progress and cancellation](#progress-and-cancellation).
 
 #### `transform(vectors, normalize?)`
 
 Project new (unseen) `vectors` into the embedding space learned by `fit()`. The training embedding is kept fixed; only the new-point positions are optimised.
 
-As in umap-learn, each new point starts at the weighted mean of its training neighbors' positions (or exactly on a training point it duplicates), then runs 100 epochs of SGD (30 above 10,000 new points, or `nEpochs / 3` when `nEpochs` is set) at a quarter of `learningRate`, always on the CPU.
+As in umap-learn, each new point starts at the weighted mean of its training neighbors' positions (or exactly on a training point it duplicates), then runs 100 epochs of SGD (30 above 10,000 new points, or `nEpochs / 3` when `nEpochs` is set) at a quarter of `learningRate`, always on the CPU. The neighbors come from an exact search among the training points, on the GPU or the CPU as [`backend`](/guide/configuration#backend) decides for `m × n × dim` work (`m` new points, `n` training points).
 
 ```ts
 async transform(vectors: UMAPInput, normalize?: boolean): Promise<Float32Array>
@@ -211,7 +214,7 @@ setParams(opts: UMAPOptions): this
 | --------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | `minDist`, `spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`, `backend`, `init` | layout only                                           |
 | `localConnectivity`, `setOpMixRatio`, `nNeighbors` up to the neighbor count already searched                                | fuzzy graph + layout                                  |
-| `nNeighbors` above the count already searched (see [`maxNeighbors`](/guide/configuration#maxneighbors)), `hnsw`             | k-NN + graph + layout                                 |
+| `nNeighbors` above the count already searched (see [`maxNeighbors`](/guide/configuration#maxneighbors))                     | k-NN + graph + layout                                 |
 | `seed`                                                                                                                      | nothing: the random stream restarts from the new seed |
 | `debug`                                                                                                                     | nothing                                               |
 
@@ -293,10 +296,9 @@ returns the stored result without copying.
 
 #### `dispose()`
 
-Free the HNSW index kept for `transform()`, the GPU buffers of a layout run in
-progress, and the cached k-NN and graph. The index lives in WebAssembly
-memory, which the garbage collector does not reclaim, so call this when you
-are done with a model. `embedding` stays available; `transform()` and
+Free the GPU buffers of a layout run in progress, and drop the training data
+kept for `transform()` and the cached k-NN and graph, so the garbage
+collector can reclaim them. `embedding` stays available; `transform()` and
 `step()` throw until `fit()` or `initializeFit(vectors)` is called again. A
 `step()` waiting on the GPU when `dispose()` is called rejects. Calling
 `dispose()` more than once is safe.
@@ -325,12 +327,14 @@ interface FitOptions {
   becomes the model (`isFinished` is `true`; `epoch` tells how far it got).
 - **Aborting**: when `signal` aborts, the fit **rejects** with
   `signal.reason` (an `AbortError` `DOMException` by default) at the next
-  epoch (CPU) or 10-epoch chunk (GPU), releases its GPU buffers and new HNSW
-  index, and leaves the previous model exactly as it was. An already-aborted
-  signal rejects before any work.
+  epoch (CPU) or 10-epoch chunk (GPU), releases its GPU buffers, and leaves
+  the previous model exactly as it was. An already-aborted signal rejects
+  before any work. The k-NN search checks the signal about every 50 ms on
+  the CPU, and once the GPU search returns.
 
-On the CPU, `fit()` yields to the event loop about every 16 ms, so a page
-stays responsive and an abort from a button click is seen promptly.
+On the CPU, `fit()` yields to the event loop about every 16 ms during the
+optimization and every 50 ms during the k-NN search, so a page stays
+responsive and an abort from a button click is seen promptly.
 
 ```ts
 const controller = new AbortController();
@@ -349,7 +353,7 @@ Invalid input fails fast with a descriptive `Error`:
 
 - **Options** (checked by the constructor and by `setParams()`): `nComponents` must be a positive integer, `nNeighbors` an integer `>= 2`, `maxNeighbors` (if set) an integer `>= 2`, `nEpochs` a non-negative integer, `spread > 0`, `0 <= minDist <= spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate` and `localConnectivity` finite and `>= 0`, `0 <= setOpMixRatio <= 1`, `backend` one of `'auto'`, `'gpu'`, `'cpu'`, and `init` `'spectral'`, `'random'` or a `Float32Array` of finite values.
 - **`init` shape**: an array `init` must hold `n × nComponents` values; this is checked when the layout starts (`fit()`, `initializeFit()`, `step()`), and by `setParams()` when the model already has data.
-- **Input** (checked by `fit()` and `transform()`): empty input, rows of different lengths, zero-length rows, and `NaN` / `±Infinity` values are rejected. For `{ data, dim }`, `dim` must be a positive integer that divides `data.length`.
+- **Input** (checked by `fit()` and `transform()`): empty input, rows of different lengths, zero-length rows, `NaN` / `±Infinity` values, and values beyond the float32 range (about `±3.4e38`; data is processed as float32) are rejected. For `{ data, dim }`, `dim` must be a positive integer that divides `data.length`.
 - **Point count**: `fit()` needs at least 2 points. `nNeighbors` counts the point itself; when `n <= nNeighbors` it is clamped to `n - 1` (as in umap-learn) instead of failing, and `transform()` uses the same clamped count.
 - **Dimensionality**: `transform()` rejects points whose dimensionality differs from the training data.
 
@@ -449,18 +453,12 @@ interface UMAPOptions {
   setOpMixRatio?: number;
   /** Initial embedding: 'spectral', 'random' or n × nComponents positions (default: 'spectral') */
   init?: UMAPInit;
-  /** SGD backend: 'auto', 'gpu' or 'cpu' (default: 'auto') */
+  /** Where the k-NN search and the SGD run: 'auto', 'gpu' or 'cpu' (default: 'auto') */
   backend?: UMAPBackend;
   /** Random seed for reproducible results (default: none → Math.random) */
   seed?: number;
   /** Enable timing instrumentation via console.time/timeEnd (default: false) */
   debug?: boolean;
-  /** HNSW index parameters */
-  hnsw?: {
-    M?: number;
-    efConstruction?: number;
-    efSearch?: number;
-  };
 }
 ```
 
@@ -507,15 +505,6 @@ partial embedding.
 const onProgress: ProgressCallback = (epoch, nEpochs) => {
   setProgress(epoch / nEpochs); // value in [0, 1)
 };
-```
-
-### `KNNResult`
-
-```ts
-interface KNNResult {
-  indices: number[][];
-  distances: number[][];
-}
 ```
 
 ### `FuzzyGraph`

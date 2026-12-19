@@ -3,33 +3,18 @@
  * initializeFit()/step()/getEmbedding(), cancellation, warm start, init
  * validation and the backend option.
  *
- * The k-NN is an exact brute-force search (WASM is unavailable in Node), and
- * the fuzzy-set builder is wrapped in a spy, so tests can count how often each
- * stage is recomputed.
+ * The k-NN search (the real one: exact, on the CPU since no WebGPU is
+ * installed here) and the fuzzy-set builder are wrapped in spies, so tests can
+ * count how often each stage is recomputed.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-vi.mock('../hnsw-knn', async () => {
-  const { exactKnn } = await import('./test-helpers');
-  const computeKNNWithIndex = vi.fn(async (vectors: ArrayLike<number>[], k: number) => ({
-    knn: exactKnn(vectors, k),
-    index: {
-      searchKnn: vi.fn((queries: ArrayLike<number>[], kq: number) => {
-        // Neighbors of new points among the training rows (no self column).
-        const train = vectors.map((v) => Array.from(v));
-        const out = queries.map((q) => exactKnn([q, ...train], kq + 1));
-        return {
-          indices: out.map((r) => r.indices[0].slice(1).map((j) => j - 1)),
-          distances: out.map((r) => r.distances[0].slice(1)),
-        };
-      }),
-      dispose: vi.fn(),
-    },
-  }));
-  return { computeKNNWithIndex };
+vi.mock('../knn', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../knn')>();
+  return { ...mod, computeKnn: vi.fn(mod.computeKnn) };
 });
 
 vi.mock('../fuzzy-set', async (importOriginal) => {
@@ -38,12 +23,14 @@ vi.mock('../fuzzy-set', async (importOriginal) => {
 });
 
 import { UMAP } from '../umap';
-import { computeKNNWithIndex } from '../hnsw-knn';
+import { computeKnn } from '../knn';
 import { computeFuzzySimplicialSet } from '../fuzzy-set';
 import type { FuzzyGraph } from '../fuzzy-set';
 import { exactKnn } from './test-helpers';
 
-const knnMock = vi.mocked(computeKNNWithIndex);
+const knnMock = vi.mocked(computeKnn);
+/** k of each training-set search (transform() searches pass `queries`). */
+const searches = () => knnMock.mock.calls.filter((c) => !c[0].queries).map((c) => c[0].k);
 const graphMock = vi.mocked(computeFuzzySimplicialSet);
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -171,8 +158,7 @@ describe('stage cache and setParams()', () => {
       backend: 'cpu',
     });
     await umap.fit(data);
-    expect(knnMock).toHaveBeenCalledTimes(1);
-    expect(knnMock.mock.calls[0][1]).toBe(20);
+    expect(searches()).toEqual([20]);
 
     for (const change of [
       { nNeighbors: 5 },
@@ -188,20 +174,18 @@ describe('stage cache and setParams()', () => {
     expect(stages(umap)._graphStage!.k).toBe(20);
   });
 
-  it('nNeighbors above the searched count, or new hnsw options, recompute the k-NN', async () => {
+  it('nNeighbors above the searched count recomputes the k-NN; backend does not', async () => {
     const umap = new UMAP({ seed: 6, nNeighbors: 10, nEpochs: 20, backend: 'cpu' });
     await umap.fit(data);
     umap.setParams({ nNeighbors: 12 });
     await stepToEnd(umap, 20);
-    expect(knnMock).toHaveBeenCalledTimes(2);
-    expect(knnMock.mock.calls[1][1]).toBe(12);
-    // The replaced index is released.
-    const first = (await knnMock.mock.results[0].value).index;
-    expect(first.dispose).toHaveBeenCalledTimes(1);
+    expect(searches()).toEqual([10, 12]);
 
-    umap.setParams({ hnsw: { efSearch: 80 } });
+    // The search is exact: its result does not depend on the backend.
+    umap.setParams({ backend: 'auto' });
     await stepToEnd(umap, 20);
-    expect(knnMock).toHaveBeenCalledTimes(3);
+    expect(searches()).toEqual([10, 12]);
+    expect(graphMock).toHaveBeenCalledTimes(2);
   });
 
   it('seed restarts the random stream without invalidating anything', async () => {
@@ -216,7 +200,7 @@ describe('stage cache and setParams()', () => {
     const direct = await new UMAP(opts).fit_transform(data);
     const wide = new UMAP({ ...opts, maxNeighbors: 25 });
     const truncated = await wide.fit_transform(data);
-    expect(knnMock.mock.calls.map((c) => c[1])).toEqual([10, 25]);
+    expect(searches()).toEqual([10, 25]);
     expect(arr(truncated)).toEqual(arr(direct));
   });
 
@@ -227,9 +211,14 @@ describe('stage cache and setParams()', () => {
     expect(stages(umap)._knnStage!.k).toBe(3 * k);
     const g = stages(umap)._graphStage!.graph;
 
-    // Same as building the graph from a k-neighbor search directly...
-    const knn = exactKnn(data, k);
-    const direct = computeFuzzySimplicialSet(knn.indices, knn.distances, k);
+    // Same as building the graph from a k-neighbor search directly (on the
+    // float32 data, with float32 distances, as the model computes them)...
+    const knn = exactKnn(
+      data.map((r) => Float32Array.from(r)),
+      k
+    );
+    const dists = knn.distances.map((r) => r.map(Math.fround));
+    const direct = computeFuzzySimplicialSet(knn.indices, dists, k);
     expect(Array.from(g.rows)).toEqual(Array.from(direct.rows));
     expect(Array.from(g.cols)).toEqual(Array.from(direct.cols));
     expect(Array.from(g.vals)).toEqual(Array.from(direct.vals));
@@ -294,7 +283,7 @@ describe('stage cache and setParams()', () => {
     await stepToEnd(umap, 20);
     expect(umap.embedding).toHaveLength(n * 3);
     expect(await umap.transform(data.slice(0, 4))).toHaveLength(4 * 3);
-    expect(knnMock).toHaveBeenCalledTimes(1);
+    expect(searches()).toHaveLength(1);
   });
 
   it('invalid setParams() throws and changes nothing', async () => {
@@ -321,6 +310,7 @@ describe('cancellation', () => {
     const umap = new UMAP({ seed: 1, nNeighbors: 10, nEpochs: 200, backend: 'cpu' });
     await umap.fit(data);
     const before = umap.embedding;
+    const kept = stages(umap)._knnStage;
 
     const controller = new AbortController();
     const seen: number[] = [];
@@ -337,11 +327,9 @@ describe('cancellation', () => {
     await expect(run).rejects.toMatchObject({ name: 'AbortError' });
     expect(seen.at(-1)).toBe(9);
 
-    // The aborted fit's index is freed and the previous model is untouched.
-    const aborted = (await knnMock.mock.results[1].value).index;
-    const kept = (await knnMock.mock.results[0].value).index;
-    expect(aborted.dispose).toHaveBeenCalledTimes(1);
-    expect(kept.dispose).not.toHaveBeenCalled();
+    // The previous model is untouched.
+    expect(searches()).toHaveLength(2);
+    expect(stages(umap)._knnStage).toBe(kept);
     expect(umap.embedding).toBe(before);
     expect(umap.isFinished).toBe(true);
     await expect(umap.transform(data.slice(0, 3))).resolves.toHaveLength(3 * 2);
@@ -450,8 +438,8 @@ describe('init option', () => {
     const wrong = new UMAP({ init: new Float32Array(n * 3), nNeighbors: 10, backend: 'cpu' });
     await expect(wrong.fit(data)).rejects.toThrow(/expected n \* nComponents = 150 \* 2 = 300/);
     expect(wrong.embedding).toBeNull();
-    // The failed fit released its index.
-    expect((await knnMock.mock.results[0].value).index.dispose).toHaveBeenCalledTimes(1);
+    // The failed fit kept nothing.
+    expect(stages(wrong)._knnStage).toBeNull();
 
     const fitted = new UMAP({ seed: 1, nNeighbors: 10, nEpochs: 10, backend: 'cpu' });
     await fitted.fit(data);
@@ -498,7 +486,7 @@ describe('dispose()', () => {
     const at = await umap.getEmbedding();
     umap.dispose();
     expect(umap.embedding).toBe(at);
-    expect((await knnMock.mock.results[0].value).index.dispose).toHaveBeenCalledTimes(1);
+    expect(stages(umap)._knnStage).toBeNull();
     await expect(umap.transform(data.slice(0, 2))).rejects.toThrow(/disposed/);
     await expect(umap.step()).rejects.toThrow(/initializeFit\(\) or fit\(\)/);
     await umap.fit(data);

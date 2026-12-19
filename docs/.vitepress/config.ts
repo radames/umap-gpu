@@ -6,7 +6,8 @@ export default defineConfig({
   base: '/umap-gpu/',
   title: 'umap-gpu',
   head: [['link', { rel: 'icon', href: 'data:,' }]],
-  description: 'UMAP with WebGPU-accelerated SGD and HNSW approximate nearest neighbors.',
+  description:
+    'UMAP for the browser: exact nearest neighbors and SGD on WebGPU, with a CPU fallback.',
   vite: {
     plugins: [llmstxt()],
   },

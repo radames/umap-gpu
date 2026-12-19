@@ -4,10 +4,9 @@
  * Measures full pipeline wall time (kNN + fuzzy set + SGD) for both backends
  * across a range of dataset sizes.
  *
- * Note: hnswlib-wasm is web-only WASM and cannot run in Node. We use an
- * O(n²) brute-force kNN here (self included at column 0, as in umap-learn
- * and the HNSW wrapper) — both backends share the same pre-computed graph,
- * so the comparison focuses on SGD performance.
+ * Both backends share the same graph, built from a brute-force kNN computed
+ * once (self included at column 0, as in umap-learn and the library), so the
+ * comparison focuses on SGD performance.
  */
 import { describe, it, beforeAll } from 'vitest';
 import { computeFuzzySimplicialSet } from '../src/fuzzy-set';

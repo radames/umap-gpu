@@ -11,8 +11,6 @@ export default defineConfig(({ command, mode }) => {
     return {
       root: demoRoot,
       base: process.env.DEMO_BASE ?? '/umap-gpu/demo/',
-      // hnswlib-wasm inlines its .wasm into its JS chunk, so there is no
-      // separate asset URL to resolve under `base`. It uses top-level await.
       build: {
         outDir: resolve(__dirname, 'docs/.vitepress/dist/demo'),
         emptyOutDir: true,
@@ -33,9 +31,6 @@ export default defineConfig(({ command, mode }) => {
             entry: resolve(__dirname, 'src/index.ts'),
             formats: ['es'],
             fileName: 'index',
-          },
-          rollupOptions: {
-            external: ['hnswlib-wasm'],
           },
         },
       };

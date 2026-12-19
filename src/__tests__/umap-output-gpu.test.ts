@@ -13,13 +13,6 @@
 
 import { describe, it, expect, beforeAll } from 'vitest';
 
-// Mock hnsw-knn so gpu/sgd.ts can be imported without WASM.
-import { vi } from 'vitest';
-vi.mock('../hnsw-knn', () => ({
-  computeKNN: vi.fn(),
-  computeKNNWithIndex: vi.fn(),
-}));
-
 import { computeFuzzySimplicialSet } from '../fuzzy-set';
 import { computeEpochsPerSample, findAB } from '../umap';
 import { GPUSgd } from '../gpu/sgd';

@@ -10,6 +10,9 @@ export type UMAPInput = number[][] | Float32Array[] | { data: Float32Array; dim:
 /** One point per entry; typed-array rows are views, never copies. */
 export type VectorRows = number[][] | Float32Array[];
 
+/** Largest float32 value. */
+const FLT_MAX = 3.4028234663852886e38;
+
 export interface NormalizedInput {
   rows: VectorRows;
   n: number;
@@ -20,7 +23,7 @@ export interface NormalizedInput {
  * Validate `input` and return it as a list of rows.
  *
  * Throws a descriptive error for empty input, zero-length or ragged rows,
- * non-finite values, and (when `expectedDim` is given) a dimensionality
+ * non-finite values or values beyond the float32 range, and (when `expectedDim` is given) a dimensionality
  * mismatch with the data the model was fitted on.
  */
 export function normalizeInput(
@@ -52,8 +55,15 @@ export function normalizeInput(
         );
       }
       for (let d = 0; d < dim; d++) {
-        if (!Number.isFinite(row[d])) {
+        const v = row[d];
+        if (!Number.isFinite(v)) {
           throw new Error(`${what}: point ${i} has a non-finite value at dimension ${d}`);
+        }
+        // The data is processed as float32, like umap-learn does.
+        if (Math.abs(v) > FLT_MAX) {
+          throw new Error(
+            `${what}: point ${i} has a value outside the float32 range at dimension ${d}`
+          );
         }
       }
     }

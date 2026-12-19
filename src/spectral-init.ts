@@ -1,4 +1,4 @@
-import type { FuzzyGraph } from './fuzzy-set';
+import type { FuzzyGraph } from './fuzzy-set.js';
 
 /**
  * Spectral initialization of the low-dimensional embedding.

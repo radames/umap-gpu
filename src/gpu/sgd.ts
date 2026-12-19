@@ -3,7 +3,7 @@
 // Vite raw import for the WGSL shader sources
 import shaderCode from './shaders/sgd.wgsl?raw';
 import applyForcesShaderCode from './shaders/apply-forces.wgsl?raw';
-import { getGPUDevice } from './device';
+import { getGPUDevice } from './device.js';
 
 export interface SGDParams {
   a: number;

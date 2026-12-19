@@ -7,6 +7,9 @@ let cachedDevice: GPUDevice | null = null;
 
 /**
  * Request and cache a WebGPU device. Returns null if WebGPU is not available.
+ *
+ * @internal Stripped from the emitted declarations (`stripInternal`) so the
+ * published types don't require `@webgpu/types` in consumer projects.
  */
 export async function getGPUDevice(): Promise<GPUDevice | null> {
   if (cachedDevice) return cachedDevice;

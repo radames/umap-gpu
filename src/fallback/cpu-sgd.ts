@@ -1,4 +1,4 @@
-import type { FuzzyGraph } from '../fuzzy-set';
+import type { FuzzyGraph } from '../fuzzy-set.js';
 
 export interface CPUSgdParams {
   a: number;

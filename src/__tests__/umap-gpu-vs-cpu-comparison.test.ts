@@ -339,8 +339,17 @@ interface QualityFixture {
 
 describe.skipIf(!webGPUAvailable)('WebGPU embedding quality vs umap-learn', () => {
   it('trustworthiness is within 0.01 of umap-learn on the parity dataset', async () => {
-    const { create } = await import('webgpu');
-    (globalThis.navigator as { gpu?: unknown }).gpu = create([]);
+    // Reuse the GPU instance installed above when there is one: replacing it
+    // lets the old instance be garbage-collected while the cached device
+    // created from it is still in use, which can crash the worker.
+    if (!(globalThis.navigator as { gpu?: unknown } | undefined)?.gpu) {
+      const { create } = await import('webgpu');
+      Object.defineProperty(globalThis, 'navigator', {
+        value: { gpu: create([]) },
+        configurable: true,
+        writable: true,
+      });
+    }
 
     const here = dirname(fileURLToPath(import.meta.url));
     const fx: QualityFixture = JSON.parse(

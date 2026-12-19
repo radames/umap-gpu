@@ -3,22 +3,7 @@ import { spectralInit } from '../spectral-init';
 import { computeFuzzySimplicialSet } from '../fuzzy-set';
 import type { FuzzyGraph } from '../fuzzy-set';
 import { makeRng } from '../rng';
-
-/** Exact k-NN (excluding self) over `points`, as the HNSW stage would return. */
-function exactKnn(points: number[][], k: number) {
-  const indices: number[][] = [];
-  const distances: number[][] = [];
-  points.forEach((p, i) => {
-    const order = points
-      .map((q, j) => ({ j, d: Math.hypot(...p.map((v, t) => v - q[t])) }))
-      .filter(({ j }) => j !== i)
-      .sort((a, b) => a.d - b.d)
-      .slice(0, k);
-    indices.push(order.map((o) => o.j));
-    distances.push(order.map((o) => o.d));
-  });
-  return { indices, distances };
-}
+import { exactKnn } from './test-helpers';
 
 /**
  * Two unit-variance Gaussian blobs in 5-D whose centers are `offset` apart in
@@ -42,7 +27,7 @@ describe('spectralInit', () => {
   const n = 2 * half;
   // Centers ~4.5 standard deviations apart: no overlap, but a handful of
   // cross-cluster k-NN edges keep the graph connected.
-  const graph = graphFor(twoClusters(half, 2), 6);
+  const graph = graphFor(twoClusters(half, 2), 7);
 
   it('returns n * nComponents finite values', () => {
     for (const nComponents of [1, 2, 3]) {
@@ -101,10 +86,72 @@ describe('spectralInit', () => {
     }
   });
 
-  // With 100 power iterations the trivial eigenvector is not isolated when the
-  // graph has several (nearly) disconnected components, so far-apart clusters
-  // overlap on both axes for roughly 1 seed in 10.
-  it.todo('separates clusters whose k-NN graphs are disconnected, for every seed');
+  it('separates clusters whose k-NN graphs are disconnected, for every seed', () => {
+    // Centers 10 apart in every coordinate: no cross-cluster k-NN edges.
+    const points = twoClusters(half, 10);
+    const disconnected = graphFor(points, 7);
+    for (let e = 0; e < disconnected.rows.length; e++) {
+      expect(disconnected.rows[e] < half).toBe(disconnected.cols[e] < half);
+    }
+    for (let seed = 0; seed < 20; seed++) {
+      const emb = spectralInit(disconnected, n, 2, makeRng(seed), points);
+      for (const v of emb) expect(Number.isFinite(v)).toBe(true);
+      // multi_component_layout: ±unit-vector meta-layout, each component
+      // within half the distance to the other → separated along x.
+      const ax: number[] = [];
+      const bx: number[] = [];
+      for (let i = 0; i < n; i++) (i < half ? ax : bx).push(emb[i * 2]);
+      const separated = Math.max(...ax) < Math.min(...bx) || Math.max(...bx) < Math.min(...ax);
+      expect(separated, `seed ${seed}`).toBe(true);
+    }
+  });
+
+  it('gives far-apart small components distinct meta-layout positions', () => {
+    // 6 far-apart triples (k = 3): 6 components > 2 * nComponents, so the
+    // component centroids get their own spectral layout (component_layout).
+    // Their exp(-d²) affinities underflow to 0, a degenerate eigenproblem;
+    // like ARPACK from a random start, the meta-layout is then a random basis,
+    // not coordinate axes that would stack several components on one spot.
+    const points: number[][] = [];
+    for (let c = 0; c < 6; c++) {
+      for (let p = 0; p < 3; p++) points.push([c * 50 + p * 0.1, (c % 2) * 30, p * 0.2]);
+    }
+    const g = graphFor(points, 3);
+    for (let seed = 0; seed < 10; seed++) {
+      const emb = spectralInit(g, 18, 2, makeRng(seed), points);
+      for (const v of emb) expect(Number.isFinite(v)).toBe(true);
+      const centroids = Array.from({ length: 6 }, (_, c) => {
+        let x = 0;
+        let y = 0;
+        for (let p = 0; p < 3; p++) {
+          x += emb[(c * 3 + p) * 2] / 3;
+          y += emb[(c * 3 + p) * 2 + 1] / 3;
+        }
+        return [x, y];
+      });
+      let minGap = Infinity;
+      for (let a = 0; a < 6; a++) {
+        for (let b = a + 1; b < 6; b++) {
+          minGap = Math.min(minGap, Math.hypot(centroids[a][0] - centroids[b][0], centroids[a][1] - centroids[b][1]));
+        }
+      }
+      // Layout is scaled to [0, 10]; stacked components would have gap ~0.
+      expect(minGap, `seed ${seed}`).toBeGreaterThan(0.1);
+    }
+  });
+
+  it('falls back to a random layout with fewer points than nComponents + 1', () => {
+    const tiny: FuzzyGraph = {
+      rows: new Uint32Array([0, 1]),
+      cols: new Uint32Array([1, 0]),
+      vals: new Float32Array([1, 1]),
+      nVertices: 2,
+    };
+    const a = spectralInit(tiny, 2, 3, makeRng(1));
+    const b = spectralInit(tiny, 2, 3, makeRng(2));
+    expect(Array.from(a)).not.toEqual(Array.from(b));
+    for (const v of a) expect(Number.isFinite(v)).toBe(true);
+  });
 
   it('returns finite output for a graph with no edges', () => {
     const empty: FuzzyGraph = {

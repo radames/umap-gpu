@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { makeRng } from '../rng';
 import { cpuSgd } from '../fallback/cpu-sgd';
 import type { FuzzyGraph } from '../fuzzy-set';
-import { computeEps } from './test-helpers';
+import { computeEpochsPerSample, findAB } from '../umap';
 
 function makeGraph(): FuzzyGraph {
   return {
@@ -48,11 +48,11 @@ describe('makeRng', () => {
 });
 
 describe('cpuSgd with seed', () => {
-  const params = { a: 1.9292, b: 0.7915 };
+  const params = findAB(0.1, 1.0);
 
   it('produces identical output for the same seed', () => {
     const graph = makeGraph();
-    const eps = computeEps(graph.vals, 50);
+    const eps = computeEpochsPerSample(graph.vals, 50);
 
     const embA = new Float32Array([5, 0, -5, 0, 5, 1, -5, 1]);
     const embB = new Float32Array(embA);
@@ -64,7 +64,7 @@ describe('cpuSgd with seed', () => {
 
   it('produces different output for different seeds', () => {
     const graph = makeGraph();
-    const eps = computeEps(graph.vals, 50);
+    const eps = computeEpochsPerSample(graph.vals, 50);
 
     const embA = new Float32Array([5, 0, -5, 0, 5, 1, -5, 1]);
     const embB = new Float32Array(embA);

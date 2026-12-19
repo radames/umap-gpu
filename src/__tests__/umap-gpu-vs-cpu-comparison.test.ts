@@ -6,19 +6,21 @@
  * are compared using topology-based metrics that are invariant to rotation,
  * reflection, and translation.
  *
- * Both paths now run the *same* Jacobi-style update (gradients are accumulated
- * from the current positions and applied once per epoch). Exact numerical
- * agreement is still NOT expected: the CPU path uses float64 arithmetic while
- * the GPU path uses float32, and the two draw *different* random negative-sample
- * vertices (the CPU consumes the RNG stream directly; the GPU derives per-edge
- * xorshift seeds from it). Both are seeded from the same fixed RNG so the
- * comparison is deterministic run-to-run rather than flaky across the threshold.
- * The tests assert *structural* equivalence:
+ * Both follow umap-learn's sampling and learning-rate schedule, but they do
+ * not run the same update: the CPU path is umap-learn's sequential per-edge
+ * SGD, while the GPU computes every step of an epoch from the positions at
+ * the start of that epoch and applies their sum (Jacobi-style). The two also
+ * draw *different* negative samples (the CPU consumes the RNG stream directly;
+ * the GPU derives per-edge xorshift seeds from it). Both are seeded from the
+ * same fixed RNG so the comparison is deterministic run-to-run. The tests
+ * assert *structural* equivalence:
  *
  *   1. Both embeddings separate the two clusters.
- *   2. The pairwise-distance rank order agrees (Spearman r > 0.8).
+ *   2. The within-cluster distance rank order agrees (Spearman r > 0.8).
  *   3. The 5-NN recall between the two embeddings exceeds 80 %.
  *   4. Both agree on the cluster label of every point's nearest neighbour.
+ *   5. On the umap-learn parity dataset, the GPU embedding's trustworthiness
+ *      is close to umap-learn's.
  *
  * Tests are skipped automatically when WebGPU is unavailable.
  */
@@ -31,11 +33,17 @@ vi.mock('../hnsw-knn', () => ({
   computeKNNWithIndex: vi.fn(),
 }));
 
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
 import { computeFuzzySimplicialSet } from '../fuzzy-set';
-import { computeEpochsPerSample } from '../umap';
+import { computeEpochsPerSample, findAB, pruneGraph } from '../umap';
+import { spectralInit } from '../spectral-init';
 import { cpuSgd } from '../fallback/cpu-sgd';
 import { GPUSgd } from '../gpu/sgd';
 import { makeRng } from '../rng';
+import { exactKnn, knnPreservation, rowsOf, trustworthiness } from './test-helpers';
 
 // ─── WebGPU availability ──────────────────────────────────────────────────────
 
@@ -43,35 +51,6 @@ const webGPUAvailable: boolean =
   (globalThis as Record<string, unknown>).__webGPUAvailable === true;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-/** Exact (brute-force) k-NN — no WASM required. */
-function bruteForceKNN(
-  vectors: number[][],
-  k: number
-): { indices: number[][]; distances: number[][] } {
-  const n = vectors.length;
-  const dim = vectors[0].length;
-  const outIdx: number[][] = [];
-  const outDist: number[][] = [];
-
-  for (let i = 0; i < n; i++) {
-    const dists: Array<{ idx: number; d: number }> = [];
-    for (let j = 0; j < n; j++) {
-      if (j === i) continue;
-      let d = 0;
-      for (let dd = 0; dd < dim; dd++) {
-        const diff = vectors[i][dd] - vectors[j][dd];
-        d += diff * diff;
-      }
-      dists.push({ idx: j, d: Math.sqrt(d) });
-    }
-    dists.sort((a, b) => a.d - b.d);
-    outIdx.push(dists.slice(0, k).map((x) => x.idx));
-    outDist.push(dists.slice(0, k).map((x) => x.d));
-  }
-
-  return { indices: outIdx, distances: outDist };
-}
 
 /**
  * Two deterministic clusters, well-separated in `dim`-dimensional space.
@@ -109,13 +88,15 @@ function dist2D(emb: Float32Array, i: number, j: number): number {
 }
 
 /**
- * Flat array of all n*(n-1)/2 pairwise distances in canonical (i < j) order.
+ * Pairwise distances (i < j) between points of the same cluster. Distances
+ * *between* clusters are left out: their rank order depends on how each
+ * cluster ends up oriented relative to the other, which UMAP does not fix.
  */
-function pairwiseDistances(emb: Float32Array, n: number): number[] {
+function withinClusterDistances(emb: Float32Array, labels: number[]): number[] {
   const dists: number[] = [];
-  for (let i = 0; i < n; i++) {
-    for (let j = i + 1; j < n; j++) {
-      dists.push(dist2D(emb, i, j));
+  for (let i = 0; i < labels.length; i++) {
+    for (let j = i + 1; j < labels.length; j++) {
+      if (labels[i] === labels[j]) dists.push(dist2D(emb, i, j));
     }
   }
   return dists;
@@ -189,10 +170,10 @@ function knnRecall(
 
 const N_PER_CLUSTER = 24;
 const DIM = 6;
-const N_NEIGHBORS = 5;
+const N_NEIGHBORS = 6; // self included, as in umap-learn
 const N_EPOCHS = 500;
 // Explicit params used by both paths to guarantee identical hyperparameters.
-const UMAP_PARAMS = { a: 1.9292, b: 0.7915, gamma: 1.0, negativeSampleRate: 5 };
+const UMAP_PARAMS = { ...findAB(0.1, 1.0), gamma: 1.0, negativeSampleRate: 5, learningRate: 1.0 };
 
 // ─── Comparison suite ─────────────────────────────────────────────────────────
 
@@ -200,6 +181,7 @@ describe.skipIf(!webGPUAvailable)('WebGPU vs CPU structural equivalence', () => 
   let cpuEmbedding: Float32Array;
   let gpuEmbedding: Float32Array;
   let labels: number[];
+  let rerunGpu: () => Promise<Float32Array>;
   const n = N_PER_CLUSTER * 2; // 48
 
   beforeAll(async () => {
@@ -220,8 +202,8 @@ describe.skipIf(!webGPUAvailable)('WebGPU vs CPU structural equivalence', () => 
     const { vectors, labels: l } = makeTwoClusters(N_PER_CLUSTER, DIM);
     labels = l;
 
-    const { indices, distances } = bruteForceKNN(vectors, N_NEIGHBORS);
-    const graph = computeFuzzySimplicialSet(indices, distances, N_NEIGHBORS);
+    const { indices, distances } = exactKnn(vectors, N_NEIGHBORS);
+    const graph = pruneGraph(computeFuzzySimplicialSet(indices, distances, N_NEIGHBORS), N_EPOCHS);
     const epochsPerSample = computeEpochsPerSample(graph.vals, N_EPOCHS);
 
     // Shared deterministic initial embedding — both paths start from the same
@@ -253,18 +235,27 @@ describe.skipIf(!webGPUAvailable)('WebGPU vs CPU structural equivalence', () => 
     // initial embedding so both paths start from the same point.
     const gpuSgd = new GPUSgd();
     await gpuSgd.init();
-    gpuEmbedding = await gpuSgd.optimize(
-      sharedInitial.slice(),
-      new Uint32Array(graph.rows),
-      new Uint32Array(graph.cols),
-      epochsPerSample,
-      n,
-      2,       // nComponents
-      N_EPOCHS,
-      UMAP_PARAMS,
-      undefined,
-      makeRng(SEED)
-    );
+    rerunGpu = () =>
+      gpuSgd.optimize(
+        sharedInitial.slice(),
+        new Uint32Array(graph.rows),
+        new Uint32Array(graph.cols),
+        epochsPerSample,
+        n,
+        2,       // nComponents
+        N_EPOCHS,
+        UMAP_PARAMS,
+        undefined,
+        makeRng(SEED)
+      );
+    gpuEmbedding = await rerunGpu();
+  });
+
+  it('the GPU path is deterministic for a seeded rng', async () => {
+    // Forces are summed as fixed-point integers, so the order in which
+    // invocations add them does not change the result.
+    const again = await rerunGpu();
+    expect(Array.from(again)).toEqual(Array.from(gpuEmbedding));
   });
 
   // ── 1. Numerical sanity ───────────────────────────────────────────────────
@@ -305,10 +296,11 @@ describe.skipIf(!webGPUAvailable)('WebGPU vs CPU structural equivalence', () => 
 
   // ── 3. Cross-implementation agreement ────────────────────────────────────
 
-  it('pairwise distance rank-order agrees between CPU and GPU (Spearman r > 0.8)', () => {
-    const cpuDists = pairwiseDistances(cpuEmbedding, n);
-    const gpuDists = pairwiseDistances(gpuEmbedding, n);
+  it('within-cluster distance rank-order agrees between CPU and GPU (Spearman r > 0.8)', () => {
+    const cpuDists = withinClusterDistances(cpuEmbedding, labels);
+    const gpuDists = withinClusterDistances(gpuEmbedding, labels);
     const r = spearmanCorrelation(cpuDists, gpuDists);
+    console.log('within-cluster Spearman r (CPU vs GPU):', r.toFixed(3));
     expect(r).toBeGreaterThan(0.8);
   });
 
@@ -334,5 +326,56 @@ describe.skipIf(!webGPUAvailable)('WebGPU vs CPU structural equivalence', () => 
       expect(gpuNNLabel).toBe(labels[i]);
       expect(cpuNNLabel).toBe(gpuNNLabel);
     }
+  });
+});
+
+// ─── Quality against umap-learn ───────────────────────────────────────────────
+
+interface QualityFixture {
+  data: number[][];
+  qualityNNeighbors: number;
+  quality: Array<{ seed: number; trustworthiness: number; knnPreservation: number }>;
+}
+
+describe.skipIf(!webGPUAvailable)('WebGPU embedding quality vs umap-learn', () => {
+  it('trustworthiness is within 0.01 of umap-learn on the parity dataset', async () => {
+    const { create } = await import('webgpu');
+    (globalThis.navigator as { gpu?: unknown }).gpu = create([]);
+
+    const here = dirname(fileURLToPath(import.meta.url));
+    const fx: QualityFixture = JSON.parse(
+      readFileSync(join(here, 'fixtures', 'umap-learn-parity.json'), 'utf8')
+    );
+    const { data, qualityNNeighbors: k, quality } = fx;
+    const n = data.length;
+    const nEpochs = 500;
+    const knn = exactKnn(data, k);
+    const graph = pruneGraph(computeFuzzySimplicialSet(knn.indices, knn.distances, k), nEpochs);
+    const eps = computeEpochsPerSample(graph.vals, nEpochs);
+
+    const gpu = new GPUSgd();
+    await gpu.init();
+    let sumT = 0;
+    let sumP = 0;
+    for (const { seed } of quality) {
+      const rng = makeRng(seed);
+      const init = spectralInit(graph, n, 2, rng, data);
+      const emb = await gpu.optimize(
+        init, new Uint32Array(graph.rows), new Uint32Array(graph.cols), eps,
+        n, 2, nEpochs, UMAP_PARAMS, undefined, rng
+      );
+      sumT += trustworthiness(data, rowsOf(emb, 2), k);
+      sumP += knnPreservation(data, rowsOf(emb, 2), k);
+    }
+    const gpuT = sumT / quality.length;
+    const gpuP = sumP / quality.length;
+    const refT = quality.reduce((s, q) => s + q.trustworthiness, 0) / quality.length;
+    const refP = quality.reduce((s, q) => s + q.knnPreservation, 0) / quality.length;
+    console.log(
+      `quality (k=${k}, ${quality.length} seeds): umap-learn T=${refT.toFixed(4)} P=${refP.toFixed(4)}; ` +
+        `GPU T=${gpuT.toFixed(4)} P=${gpuP.toFixed(4)}`
+    );
+    expect(gpuT).toBeGreaterThan(refT - 0.01);
+    expect(gpuP).toBeGreaterThan(refP - 0.03);
   });
 });

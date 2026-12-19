@@ -86,6 +86,8 @@ Returns `this` for chaining. Calling `fit()` again replaces the model and frees 
 
 Project new (unseen) `vectors` into the embedding space learned by `fit()`. The training embedding is kept fixed; only the new-point positions are optimised.
 
+As in umap-learn, each new point starts at the weighted mean of its training neighbors' positions (or exactly on a training point it duplicates), then runs 100 epochs of SGD (30 above 10,000 new points, or `nEpochs / 3` when `nEpochs` is set) at a quarter of `learningRate`, always on the CPU.
+
 ```ts
 async transform(vectors: UMAPInput, normalize?: boolean): Promise<Float32Array>
 ```
@@ -156,9 +158,9 @@ dispose(): void
 
 Invalid input fails fast with a descriptive `Error`:
 
-- **Options** (checked by the constructor and by `fit()`): `nComponents` must be a positive integer, `nNeighbors` an integer `>= 2`, `nEpochs` a non-negative integer, `spread > 0`, and `0 <= minDist <= spread`.
+- **Options** (checked by the constructor and by `fit()`): `nComponents` must be a positive integer, `nNeighbors` an integer `>= 2`, `nEpochs` a non-negative integer, `spread > 0`, `0 <= minDist <= spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate` and `localConnectivity` finite and `>= 0`, and `0 <= setOpMixRatio <= 1`.
 - **Input** (checked by `fit()` and `transform()`): empty input, rows of different lengths, zero-length rows, and `NaN` / `±Infinity` values are rejected. For `{ data, dim }`, `dim` must be a positive integer that divides `data.length`.
-- **Point count**: `fit()` needs at least 2 points. With fewer than `nNeighbors + 1` points, the neighbor count is clamped to `n - 1` (as in umap-learn) instead of failing; `transform()` uses the same clamped count.
+- **Point count**: `fit()` needs at least 2 points. `nNeighbors` counts the point itself; when `n <= nNeighbors` it is clamped to `n - 1` (as in umap-learn) instead of failing, and `transform()` uses the same clamped count.
 - **Dimensionality**: `transform()` rejects points whose dimensionality differs from the training data.
 
 ---
@@ -242,14 +244,24 @@ const embedding = await fit({ data, dim: 4 });
 interface UMAPOptions {
   /** Embedding dimensionality (default: 2) */
   nComponents?: number;
-  /** Number of nearest neighbors (default: 15) */
+  /** Neighborhood size, counting the point itself (default: 15) */
   nNeighbors?: number;
-  /** Number of optimization epochs (default: auto — 500 for <10k points, 200 otherwise) */
+  /** Number of optimization epochs (default: auto — 500 for <= 10k points, 200 otherwise) */
   nEpochs?: number;
   /** Minimum distance in the embedding (default: 0.1) */
   minDist?: number;
   /** Spread of the embedding (default: 1.0) */
   spread?: number;
+  /** Initial SGD learning rate, decayed linearly to 0 (default: 1.0) */
+  learningRate?: number;
+  /** Weight of the repulsive (negative-sample) steps (default: 1.0) */
+  repulsionStrength?: number;
+  /** Negative samples per positive edge sample (default: 5) */
+  negativeSampleRate?: number;
+  /** Nearest neighbors assumed fully connected (default: 1.0) */
+  localConnectivity?: number;
+  /** 1 = fuzzy union, 0 = fuzzy intersection of the neighbor graphs (default: 1.0) */
+  setOpMixRatio?: number;
   /** Random seed for reproducible results (default: none → Math.random) */
   seed?: number;
   /** Enable timing instrumentation via console.time/timeEnd (default: false) */

@@ -28,6 +28,10 @@ export interface HNSWSearchableIndex {
 /**
  * Compute k-nearest neighbors using HNSW (Hierarchical Navigable Small World)
  * via hnswlib-wasm: an O(n log n) approximate nearest neighbor search.
+ *
+ * Follows umap-learn's convention: each row holds `nNeighbors` entries and
+ * the point itself is one of them, at column 0 with distance 0. So
+ * `nNeighbors = 15` gives each point 14 other neighbors.
  */
 export async function computeKNN(
   vectors: VectorRows,
@@ -58,20 +62,23 @@ export async function computeKNNWithIndex(
   hnswIndex.setEfSearch(Math.max(efSearch, nNeighbors));
   hnswIndex.addItems(vectors, false);
 
-  // Query all training vectors (same as computeKNN)
   const knnIndices: number[][] = [];
   const knnDistances: number[][] = [];
+  const nOthers = nNeighbors - 1;
 
   for (let i = 0; i < n; i++) {
-    const result = hnswIndex.searchKnn(vectors[i], nNeighbors + 1, undefined);
-    const filtered = result.neighbors
+    // The search normally returns the point itself; if it doesn't (the search
+    // is approximate, or duplicates crowd it out), the extra result covers it.
+    const result = hnswIndex.searchKnn(vectors[i], Math.min(nNeighbors, n), undefined);
+    const others = result.neighbors
       .map((idx: number, j: number) => ({ idx, dist: result.distances[j] }))
       .filter(({ idx }: { idx: number }) => idx !== i)
-      .slice(0, nNeighbors);
+      .sort((a: { dist: number }, b: { dist: number }) => a.dist - b.dist)
+      .slice(0, nOthers);
 
-    knnIndices.push(filtered.map(({ idx }: { idx: number }) => idx));
-    // Bug 3 fix: hnswlib 'l2' space returns SQUARED Euclidean distances.
-    knnDistances.push(filtered.map(({ dist }: { dist: number }) => Math.sqrt(dist)));
+    knnIndices.push([i, ...others.map(({ idx }: { idx: number }) => idx)]);
+    // hnswlib's 'l2' space returns SQUARED Euclidean distances.
+    knnDistances.push([0, ...others.map(({ dist }: { dist: number }) => Math.sqrt(dist))]);
   }
 
   let disposed = false;
@@ -89,7 +96,7 @@ export async function computeKNNWithIndex(
           .slice(0, k);
 
         indices.push(sorted.map(({ idx }: { idx: number }) => idx));
-        // Bug 3 fix: take sqrt of squared L2 distances from hnswlib 'l2' space.
+        // hnswlib's 'l2' space returns SQUARED Euclidean distances.
         distances.push(sorted.map(({ dist }: { dist: number }) => Math.sqrt(dist)));
       }
 

@@ -36,7 +36,7 @@ const embedding = await fit(vectors);
 // embedding[i*2+1] → y coordinate of point i
 ```
 
-The function automatically uses WebGPU acceleration when available and silently falls back to CPU otherwise.
+The function automatically uses WebGPU acceleration when available and silently falls back to CPU otherwise. The algorithm follows [umap-learn](https://github.com/lmcinnes/umap) 0.6.1 with its default settings; options use the same defaults (`nNeighbors` counts the point itself, as there).
 
 ## Train Once, Project Many Times
 

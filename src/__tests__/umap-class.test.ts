@@ -18,12 +18,15 @@ vi.mock('../hnsw-knn', () => {
     },
   };
 
+  // Like the real wrapper: column 0 is the point itself at distance 0,
+  // followed by the lowest-indexed other points.
   const fakeKNNResult = (n: number, nNeighbors: number) => ({
-    indices: Array.from({ length: n }, () =>
-      Array.from({ length: nNeighbors }, (_, j) => j)
-    ),
+    indices: Array.from({ length: n }, (_, i) => [
+      i,
+      ...Array.from({ length: n }, (_, j) => j).filter((j) => j !== i).slice(0, nNeighbors - 1),
+    ]),
     distances: Array.from({ length: n }, () =>
-      Array.from({ length: nNeighbors }, (_, j) => (j + 1) * 0.1)
+      Array.from({ length: nNeighbors }, (_, j) => j * 0.1)
     ),
   });
 

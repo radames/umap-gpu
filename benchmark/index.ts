@@ -5,22 +5,22 @@
  * across a range of dataset sizes.
  *
  * Note: hnswlib-wasm is web-only WASM and cannot run in Node. We use an
- * O(n²) brute-force kNN here — both backends share the same pre-computed
- * graph, so the comparison focuses on SGD performance.
+ * O(n²) brute-force kNN here (self included at column 0, as in umap-learn
+ * and the HNSW wrapper) — both backends share the same pre-computed graph,
+ * so the comparison focuses on SGD performance.
  */
 import { describe, it, beforeAll } from 'vitest';
 import { computeFuzzySimplicialSet } from '../src/fuzzy-set';
-import { computeEpochsPerSample } from '../src/umap';
+import { computeEpochsPerSample, findAB, pruneGraph } from '../src/umap';
 import { cpuSgd } from '../src/fallback/cpu-sgd';
 import { GPUSgd } from '../src/gpu/sgd';
-import { findAB } from '../src/umap';
 
 const SIZES = [100, 500, 1_000, 5_000, 10_000];
 const DIM = 50;
-const N_NEIGHBORS = 15;
+const N_NEIGHBORS = 15; // includes self
 const N_EPOCHS = 200;
 const { a, b } = findAB(0.1, 1.0);
-const SGD_PARAMS = { a, b, gamma: 1.0, negativeSampleRate: 5 };
+const SGD_PARAMS = { a, b, gamma: 1.0, negativeSampleRate: 5, learningRate: 1.0 };
 
 function makeVectors(n: number, dim: number): number[][] {
   const vecs: number[][] = [];
@@ -43,7 +43,6 @@ function bruteForceKNN(
   for (let i = 0; i < n; i++) {
     const dists: Array<{ idx: number; d: number }> = [];
     for (let j = 0; j < n; j++) {
-      if (j === i) continue;
       let d = 0;
       for (let dd = 0; dd < dim; dd++) {
         const diff = vectors[i][dd] - vectors[j][dd];
@@ -51,7 +50,7 @@ function bruteForceKNN(
       }
       dists.push({ idx: j, d: Math.sqrt(d) });
     }
-    dists.sort((a, b) => a.d - b.d);
+    dists.sort((a, b) => a.d - b.d || a.idx - b.idx);
     outIdx.push(dists.slice(0, k).map((x) => x.idx));
     outDist.push(dists.slice(0, k).map((x) => x.d));
   }
@@ -74,10 +73,10 @@ describe.sequential('CPU', () => {
       const t0 = performance.now();
 
       const { indices, distances } = bruteForceKNN(vectors, N_NEIGHBORS);
-      const graph = computeFuzzySimplicialSet(indices, distances, N_NEIGHBORS);
+      const graph = pruneGraph(computeFuzzySimplicialSet(indices, distances, N_NEIGHBORS), N_EPOCHS);
       const epochsPerSample = computeEpochsPerSample(graph.vals, N_EPOCHS);
       const embedding = makeInitialEmbedding(n);
-      cpuSgd(embedding, graph, epochsPerSample, n, 2, N_EPOCHS, { a, b });
+      cpuSgd(embedding, graph, epochsPerSample, n, 2, N_EPOCHS, SGD_PARAMS);
 
       const ms = Math.round(performance.now() - t0);
       cpuResults.push({ n, ms });
@@ -111,7 +110,7 @@ describe.sequential('GPU', () => {
       const t0 = performance.now();
 
       const { indices, distances } = bruteForceKNN(vectors, N_NEIGHBORS);
-      const graph = computeFuzzySimplicialSet(indices, distances, N_NEIGHBORS);
+      const graph = pruneGraph(computeFuzzySimplicialSet(indices, distances, N_NEIGHBORS), N_EPOCHS);
       const epochsPerSample = computeEpochsPerSample(graph.vals, N_EPOCHS);
       const embedding = makeInitialEmbedding(n);
 

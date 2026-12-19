@@ -9,6 +9,13 @@ interface UMAPOptions {
   nEpochs?: number;
   minDist?: number;
   spread?: number;
+  learningRate?: number;
+  repulsionStrength?: number;
+  negativeSampleRate?: number;
+  localConnectivity?: number;
+  setOpMixRatio?: number;
+  seed?: number;
+  debug?: boolean;
   hnsw?: {
     M?: number;
     efConstruction?: number;
@@ -31,9 +38,9 @@ The number of dimensions in the output embedding. Use `2` for 2D scatter plots, 
 - **Type**: `number`
 - **Default**: `15`
 
-The number of nearest neighbors used when constructing the fuzzy topological representation. Higher values produce a more global view of the data structure; lower values focus on local structure.
+The size of the local neighborhood used when constructing the fuzzy topological representation. As in umap-learn, the count includes the point itself: `15` links each point to its 14 nearest other points. Higher values produce a more global view of the data structure; lower values focus on local structure.
 
-Typical range: `5` – `50`. Must be an integer `>= 2`. When the dataset has `n <= nNeighbors` points, `n - 1` neighbors are used instead.
+Typical range: `5` – `50`. Must be an integer `>= 2`. When the dataset has `n <= nNeighbors` points, `n - 1` is used instead.
 
 ### `nEpochs`
 
@@ -57,6 +64,52 @@ Typical range: `0.0` – `0.99`. Must satisfy `0 <= minDist <= spread`.
 - **Default**: `1.0`
 
 The effective scale of the embedded points. Works in combination with `minDist` to control how tightly points are packed. Must be positive.
+
+### `seed`
+
+- **Type**: `number`
+- **Default**: none (`Math.random`)
+
+Seeds the random number generator for reproducible results.
+
+## Advanced Options
+
+These mirror the umap-learn parameters of the same name (`learning_rate`, `repulsion_strength`, `negative_sample_rate`, `local_connectivity`, `set_op_mix_ratio`), with the same defaults. Most users don't need to change them.
+
+### `learningRate`
+
+- **Type**: `number`
+- **Default**: `1.0`
+
+Initial SGD step size. It decays linearly to 0 over `nEpochs`. `transform()` uses a quarter of it. Must be `>= 0`.
+
+### `repulsionStrength`
+
+- **Type**: `number`
+- **Default**: `1.0`
+
+Weight of the repulsive steps taken for negative samples. Larger values push unrelated points further apart. Must be `>= 0`.
+
+### `negativeSampleRate`
+
+- **Type**: `number`
+- **Default**: `5`
+
+Number of negative (repulsive) samples drawn per positive edge sample. Higher values cost more time per epoch and give more repulsion. Must be `>= 0`; `0` disables repulsion.
+
+### `localConnectivity`
+
+- **Type**: `number`
+- **Default**: `1.0`
+
+How many nearest neighbors each point is assumed to be fully connected to (membership strength 1); may be fractional. Higher values make the graph more connected locally. Must be `>= 0`.
+
+### `setOpMixRatio`
+
+- **Type**: `number`
+- **Default**: `1.0`
+
+How the two directed neighbor graphs (i → j and j → i) are combined: `1` is a fuzzy union, `0` a fuzzy intersection, and values in between interpolate. Must be in `[0, 1]`.
 
 ## HNSW Options
 

@@ -1,11 +1,12 @@
 # Configuration
 
-All options are passed through the `UMAPOptions` interface, shared by both the `fit` function and the `UMAP` class constructor.
+All options are passed through the `UMAPOptions` interface, shared by the `fit` function, the `UMAP` class constructor, and `UMAP.setParams()`.
 
 ```ts
 interface UMAPOptions {
   nComponents?: number;
   nNeighbors?: number;
+  maxNeighbors?: number;
   nEpochs?: number;
   minDist?: number;
   spread?: number;
@@ -14,6 +15,8 @@ interface UMAPOptions {
   negativeSampleRate?: number;
   localConnectivity?: number;
   setOpMixRatio?: number;
+  init?: 'spectral' | 'random' | Float32Array;
+  backend?: 'auto' | 'gpu' | 'cpu';
   seed?: number;
   debug?: boolean;
   hnsw?: {
@@ -70,7 +73,96 @@ The effective scale of the embedded points. Works in combination with `minDist` 
 - **Type**: `number`
 - **Default**: none (`Math.random`)
 
-Seeds the random number generator for reproducible results.
+Seeds the random number generator for reproducible results. A seeded fit is
+reproducible on each backend (CPU and GPU give different, but each
+deterministic, results), and gives the same embedding whether it runs through
+`fit()` or `step()`. Passing `seed` to `setParams()` restarts the random stream.
+
+## Real-time Options
+
+### `maxNeighbors`
+
+- **Type**: `number`
+- **Default**: `nNeighbors`
+
+How many neighbors (counting the point itself) the k-NN search computes. Set
+it above `nNeighbors` when you plan to change `nNeighbors` with `setParams()`,
+for example from a slider: any `nNeighbors` up to `maxNeighbors` then builds
+the graph from the first `nNeighbors` columns of the cached neighbor lists
+instead of searching again. Raising `nNeighbors` above it triggers a new
+search. Must be an integer `>= 2`; values below `nNeighbors` are ignored.
+
+Each point's neighbor list is sorted by distance, so with an exact search the
+first `k` columns of a wider search are exactly a `k`-neighbor search, and the
+resulting graph and embedding are identical. With HNSW (approximate), a wider
+search uses a larger candidate list (`ef = max(efSearch, k)`), so its first `k`
+columns can only be as good or better than a direct `k` search: results can
+differ slightly from a fit with `maxNeighbors` unset. The search costs more
+for larger `maxNeighbors`.
+
+### `init`
+
+- **Type**: `'spectral' | 'random' | Float32Array`
+- **Default**: `'spectral'`
+
+How the embedding is initialised before SGD:
+
+- `'spectral'`: umap-learn's spectral layout of the graph.
+- `'random'`: uniform random positions (`uniform(-10, 10)`, as umap-learn).
+- A `Float32Array` of `n × nComponents` finite values (row-major): your own
+  starting positions, e.g. a previous embedding of the same points.
+
+As in umap-learn, every initialisation is then rescaled per axis into
+`[0, 10]`. Unlike umap-learn, an array `init` with duplicated rows does not
+get a small jitter, so duplicated rows stay together. Non-finite values are
+rejected by the constructor and `setParams()`; a wrong length is rejected
+when the layout starts (or by `setParams()` on a model that has data).
+
+After `setParams()`, the next layout run starts from the current embedding
+(a warm start) and `init` is not used, unless `init` itself was passed to
+`setParams()`.
+
+### `backend`
+
+- **Type**: `'auto' | 'gpu' | 'cpu'`
+- **Default**: `'auto'`
+
+Which SGD implementation optimizes the layout:
+
+- `'auto'`: the GPU when WebGPU is available (`navigator.gpu` exists) and the
+  dataset has at least **512 points**, otherwise the CPU. If the GPU fails
+  (at start or mid-run), the run continues on the CPU with a console warning.
+- `'gpu'`: always WebGPU; the fit rejects if WebGPU is unavailable or fails.
+- `'cpu'`: never touches the GPU.
+
+`UMAP.activeBackend` reports which one is running. `transform()` always runs
+on the CPU.
+
+The 512-point threshold is a heuristic, not a measured crossover for your
+hardware. Measured with `npm run bench:realtime` (and the same code in
+headless Chrome 159) on one Apple-silicon Mac, 16-dimensional clustered data,
+`nNeighbors = 15`:
+
+| Points | CPU, 5 epochs + readback | GPU, 5 epochs + readback | CPU, 500 epochs | GPU, 500 epochs |
+|---:|---:|---:|---:|---:|
+| 100 | 1.0 ms | 1.0 ms | 107 ms | 57 ms |
+| 250 | 2.9 ms | 0.9 ms | 283 ms | 57 ms |
+| 500 | 5.8 ms | 0.9 ms | 604 ms | 60 ms |
+| 1,000 | 11.9 ms | 1.0 ms | 1,179 ms | 64 ms |
+| 2,000 | 23.9 ms | 1.2 ms | 2,394 ms | 81 ms |
+| 4,000 | 49.0 ms | 1.6 ms | 5,004 ms | 122 ms |
+
+(Chrome numbers; Node with the `webgpu` package was within about 10%.
+Starting a GPU run with the pipelines already compiled took under 8 ms, and
+the first device request plus shader compilation 5–7 ms.)
+
+On that machine the GPU is level at 100 points and ahead from 250. The
+threshold is set higher because GPUs with a slower readback (discrete cards,
+other browsers and drivers) were not measured, and because below a few
+hundred points the CPU costs only a few milliseconds per frame. Note that the
+CPU optimizer runs on the main thread: at a few thousand points a CPU frame
+no longer fits in a 60 fps budget. Set `backend` explicitly when you know your
+target hardware.
 
 ## Advanced Options
 
@@ -135,6 +227,16 @@ The size of the dynamic candidate list used during HNSW graph construction. High
 - **Default**: `50`
 
 The size of the dynamic candidate list used at query time. Increase this to improve recall at the cost of slower queries.
+
+## Changing Options After a Fit
+
+`UMAP.setParams()` takes the same options and recomputes only what depends
+on them: layout options (`minDist`, `spread`, `learningRate`,
+`repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`,
+`backend`, `init`) re-run the layout; `nNeighbors` (up to `maxNeighbors`),
+`localConnectivity` and `setOpMixRatio` also rebuild the fuzzy graph from the
+cached k-NN; a larger `nNeighbors` or new `hnsw` options search again. See
+[`setParams()`](/guide/api#setparams-opts).
 
 ## Example: Full Configuration
 

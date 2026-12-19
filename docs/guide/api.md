@@ -10,7 +10,7 @@ Fit UMAP to the given high-dimensional vectors and return a low-dimensional embe
 function fit(
   vectors: UMAPInput,
   opts?: UMAPOptions,
-  onProgress?: ProgressCallback
+  onProgress?: ProgressCallback | FitOptions
 ): Promise<Float32Array>
 ```
 
@@ -20,7 +20,7 @@ function fit(
 |-----------|------|-------------|
 | `vectors` | `UMAPInput` | High-dimensional input points: `number[][]`, `Float32Array[]`, or a flat `{ data, dim }`. See [`UMAPInput`](#umapinput). |
 | `opts` | `UMAPOptions` | Optional configuration. See [Configuration](/guide/configuration). |
-| `onProgress` | `ProgressCallback` | Optional callback invoked after each optimisation epoch. Receives `(epoch, nEpochs)`. |
+| `onProgress` | `ProgressCallback \| FitOptions` | Optional progress callback, or `{ onProgress, signal }`. See [Progress and cancellation](#progress-and-cancellation). |
 
 **Returns**
 
@@ -46,11 +46,26 @@ const embedding = await fit(vectors, { nNeighbors: 15, minDist: 0.1 }, (epoch, t
 2. Fuzzy simplicial set construction (graph weights)
 3. SGD optimization (WebGPU-accelerated, with CPU fallback)
 
+The model `fit()` creates internally is disposed when it returns, so its HNSW
+index (WebAssembly memory) is freed. Use the [`UMAP`](#class-umap) class to keep
+a model for `transform()` or for real-time updates.
+
 ---
 
 ## `class UMAP`
 
-Stateful UMAP model supporting separate `fit` / `transform` / `fit_transform` calls.
+Stateful UMAP model supporting separate `fit` / `transform` / `fit_transform`
+calls, and a step API for animating the optimization and re-laying out the
+data when a parameter changes. See [Real-time use](/guide/getting-started#real-time-use).
+
+The model caches its three stages: the k-NN search, the fuzzy graph, and the
+layout (initialisation + SGD). [`setParams()`](#setparams-opts) invalidates only
+the stages that depend on what changed.
+
+Calls that touch the model (`fit`, `fit_transform`, `initializeFit`, `step`,
+`getEmbedding`) run one at a time, in call order: starting one while another is
+in progress queues it. Don't await one of them from inside a progress callback
+of another, which would wait forever.
 
 ### Constructor
 
@@ -68,7 +83,40 @@ Throws if an option is out of range; see [Validation](#validation).
 embedding: Float32Array | null
 ```
 
-The low-dimensional embedding produced by the last `fit()` call. `null` before `fit()` is called.
+The training embedding, row-major `[n × nComponents]`: the result of the last
+completed `fit()` or layout run, or, while a run is in progress, the latest
+positions read by `getEmbedding()` (or the initial positions after
+`initializeFit()`). `null` before the first fit. The model never mutates an
+array after exposing it here, so it is safe to keep a reference.
+
+#### `epoch`, `totalEpochs`
+
+```ts
+readonly epoch: number
+readonly totalEpochs: number
+```
+
+Epochs completed by the current layout run, and its total. Both are `0`
+before any run.
+
+#### `isFinished`
+
+```ts
+readonly isFinished: boolean
+```
+
+`true` when the current run has completed (or was stopped by a progress
+callback) and no `setParams()` change is waiting to be applied, i.e. `step()`
+has nothing left to do.
+
+#### `activeBackend`
+
+```ts
+readonly activeBackend: 'gpu' | 'cpu' | null
+```
+
+The backend running the current layout: what `backend: 'auto'` resolved to,
+or `'cpu'` after a GPU failure under `'auto'`. `null` before any run.
 
 ### Methods
 
@@ -77,10 +125,13 @@ The low-dimensional embedding produced by the last `fit()` call. `null` before `
 Train UMAP on `vectors`. Stores the resulting embedding in `this.embedding` and retains the HNSW index for subsequent `transform()` calls.
 
 ```ts
-async fit(vectors: UMAPInput, onProgress?: ProgressCallback): Promise<this>
+async fit(vectors: UMAPInput, onProgress?: ProgressCallback | FitOptions): Promise<this>
 ```
 
-Returns `this` for chaining. Calling `fit()` again replaces the model and frees the previous HNSW index.
+Returns `this` for chaining. Calling `fit()` again recomputes every stage from
+the new data, replaces the model and frees the previous HNSW index. If the fit
+fails or is aborted, the previous model (embedding, index, cached stages)
+stays as it was. See [Progress and cancellation](#progress-and-cancellation).
 
 #### `transform(vectors, normalize?)`
 
@@ -92,7 +143,10 @@ As in umap-learn, each new point starts at the weighted mean of its training nei
 async transform(vectors: UMAPInput, normalize?: boolean): Promise<Float32Array>
 ```
 
-Must be called after `fit()`. Throws if the model has not been fitted, has been disposed, or if the points have a different dimensionality than the training data.
+Must be called after `fit()` (or `initializeFit()`). Uses the neighbor count
+and layout options that `this.embedding` was laid out with. Throws if the
+model has not been fitted, has been disposed, or if the points have a
+different dimensionality than the training data.
 
 **Parameters**
 
@@ -110,7 +164,7 @@ Convenience method equivalent to calling `fit(vectors)` and returning the traini
 ```ts
 async fit_transform(
   vectors: UMAPInput,
-  onProgress?: ProgressCallback,
+  onProgress?: ProgressCallback | FitOptions,
   normalize?: boolean
 ): Promise<Float32Array>
 ```
@@ -120,7 +174,7 @@ async fit_transform(
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `vectors` | `UMAPInput` | High-dimensional input points. |
-| `onProgress` | `ProgressCallback` | Optional callback invoked after each optimisation epoch. Receives `(epoch, nEpochs)`. |
+| `onProgress` | `ProgressCallback \| FitOptions` | Optional progress callback, or `{ onProgress, signal }`. See [Progress and cancellation](#progress-and-cancellation). |
 | `normalize` | `boolean` | When `true`, min-max normalises each dimension of the returned embedding to [0, 1]. The stored training embedding is never mutated. Default: `false`. |
 
 **Example**
@@ -143,22 +197,155 @@ const newEmbedding = await umap.transform(testVectors);
 const embedding = await umap.fit_transform(allVectors);
 ```
 
+#### `setParams(opts)`
+
+Change options on a fitted (or initialized) model. Nothing is recomputed
+right away: the next `step()`, `initializeFit()` or `transform()` rebuilds
+only the stages that depend on what changed.
+
+```ts
+setParams(opts: UMAPOptions): this
+```
+
+| Changed option | Recomputed |
+|---|---|
+| `minDist`, `spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`, `backend`, `init` | layout only |
+| `localConnectivity`, `setOpMixRatio`, `nNeighbors` up to the neighbor count already searched | fuzzy graph + layout |
+| `nNeighbors` above the count already searched (see [`maxNeighbors`](/guide/configuration#maxneighbors)), `hnsw` | k-NN + graph + layout |
+| `seed` | nothing: the random stream restarts from the new seed |
+| `debug` | nothing |
+
+The new layout run starts from the current embedding (a warm start), so
+points move from where they are instead of jumping to a new initialisation.
+Passing `init` makes the next run start from that initialisation instead
+(after that, later changes warm-start again). A changed `nComponents` also
+starts from `init`.
+
+Options are merged into the current ones; passing a key with the value
+`undefined` resets it to its default. Throws, changing nothing, if the merged
+options are invalid (see [Validation](#validation)). Returns `this`.
+
+```ts
+umap.setParams({ minDist: 0.5 });        // layout only
+umap.setParams({ nNeighbors: 8 });       // graph from the cached k-NN, then layout
+umap.setParams({ init: 'spectral' });    // re-initialize on the next step()
+```
+
+#### `initializeFit(vectors?)`
+
+Prepare a layout run without running any epoch, for driving the optimization
+with `step()`. Returns the run's total number of epochs.
+
+```ts
+async initializeFit(vectors?: UMAPInput): Promise<number>
+```
+
+- **With `vectors`**: computes the k-NN, the fuzzy graph and the initial
+  embedding of the new data, like the first half of `fit()`. `this.embedding`
+  becomes the initial positions. If it fails, the previous model stays usable.
+- **Without arguments**: starts a new run on the data already loaded, reusing
+  the k-NN and graph if they are still valid for the current options, and
+  starting from the current embedding (unless `init` was passed to
+  `setParams()`).
+
+#### `step(nEpochs?)`
+
+Advance the current layout run by up to `nEpochs` epochs (default `1`) and
+return the number of epochs completed so far in that run.
+
+```ts
+async step(nEpochs?: number): Promise<number>
+```
+
+If `setParams()` changed something since the last call, `step()` first
+rebuilds what it invalidated and starts a new run (`epoch` restarts at 0 and
+`totalEpochs` refers to the new run). Once the run has finished, `step()` is
+a no-op that returns `totalEpochs`.
+
+On the GPU, `step()` waits for the GPU to finish its epochs (one
+`onSubmittedWorkDone` per call, plus one every 50 epochs for large steps) but
+does not read the positions back; call `getEmbedding()` when you need them.
+When the run completes, the final embedding is read back into
+`this.embedding` and the run's GPU buffers are released. If an epoch fails,
+the run's GPU buffers are released, `step()` rejects, and the next `step()`
+starts a new run.
+
+A seeded run produces exactly the same embedding whether it is driven by
+`fit()` or by `step()` calls of any size.
+
+#### `getEmbedding()`
+
+The current training embedding, also stored in `this.embedding`.
+
+```ts
+async getEmbedding(): Promise<Float32Array>
+```
+
+While a GPU run is in progress this is a **GPU → CPU readback**: a buffer
+copy plus `mapAsync`, which costs little GPU time but a full round trip of
+latency (well under a millisecond in Node on Apple silicon; more in browsers
+and on discrete GPUs). Call it once per frame you draw, not after every
+epoch. On the CPU it is a copy of the positions. Once a run has finished it
+returns the stored result without copying.
+
 #### `dispose()`
 
-Free the HNSW index kept for `transform()`. The index lives in WebAssembly
+Free the HNSW index kept for `transform()`, the GPU buffers of a layout run in
+progress, and the cached k-NN and graph. The index lives in WebAssembly
 memory, which the garbage collector does not reclaim, so call this when you
-are done with a model. `embedding` stays available; `transform()` throws until
-`fit()` is called again. Calling `dispose()` more than once is safe.
+are done with a model. `embedding` stays available; `transform()` and
+`step()` throw until `fit()` or `initializeFit(vectors)` is called again. A
+`step()` waiting on the GPU when `dispose()` is called rejects. Calling
+`dispose()` more than once is safe.
 
 ```ts
 dispose(): void
+```
+
+### Progress and cancellation
+
+`fit()` and `fit_transform()` (and the functional `fit()`) take either a
+progress callback or a `FitOptions` object:
+
+```ts
+interface FitOptions {
+  onProgress?: ProgressCallback;
+  signal?: AbortSignal;
+}
+```
+
+- **Progress**: on the CPU the callback runs after every epoch; on the GPU
+  after every 10 epochs (each call waits for the GPU once). `epoch` is the
+  zero-based index of the last completed epoch.
+- **Stopping early**: if the callback returns `false`, the optimization stops
+  after that epoch and the fit **resolves** with the partial embedding, which
+  becomes the model (`isFinished` is `true`; `epoch` tells how far it got).
+- **Aborting**: when `signal` aborts, the fit **rejects** with
+  `signal.reason` (an `AbortError` `DOMException` by default) at the next
+  epoch (CPU) or 10-epoch chunk (GPU), releases its GPU buffers and new HNSW
+  index, and leaves the previous model exactly as it was. An already-aborted
+  signal rejects before any work.
+
+On the CPU, `fit()` yields to the event loop about every 16 ms, so a page
+stays responsive and an abort from a button click is seen promptly.
+
+```ts
+const controller = new AbortController();
+cancelButton.onclick = () => controller.abort();
+try {
+  await umap.fit(vectors, { signal: controller.signal, onProgress: (e, n) => bar.value = e / n });
+} catch (err) {
+  if ((err as Error).name !== 'AbortError') throw err;
+  // umap still holds the previous model, if any.
+}
 ```
 
 ### Validation
 
 Invalid input fails fast with a descriptive `Error`:
 
-- **Options** (checked by the constructor and by `fit()`): `nComponents` must be a positive integer, `nNeighbors` an integer `>= 2`, `nEpochs` a non-negative integer, `spread > 0`, `0 <= minDist <= spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate` and `localConnectivity` finite and `>= 0`, and `0 <= setOpMixRatio <= 1`.
+- **Options** (checked by the constructor and by `setParams()`): `nComponents` must be a positive integer, `nNeighbors` an integer `>= 2`, `maxNeighbors` (if set) an integer `>= 2`, `nEpochs` a non-negative integer, `spread > 0`, `0 <= minDist <= spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate` and `localConnectivity` finite and `>= 0`, `0 <= setOpMixRatio <= 1`, `backend` one of `'auto'`, `'gpu'`, `'cpu'`, and `init` `'spectral'`, `'random'` or a `Float32Array` of finite values.
+- **`init` shape**: an array `init` must hold `n × nComponents` values; this is checked when the layout starts (`fit()`, `initializeFit()`, `step()`), and by `setParams()` when the model already has data.
 - **Input** (checked by `fit()` and `transform()`): empty input, rows of different lengths, zero-length rows, and `NaN` / `±Infinity` values are rejected. For `{ data, dim }`, `dim` must be a positive integer that divides `data.length`.
 - **Point count**: `fit()` needs at least 2 points. `nNeighbors` counts the point itself; when `n <= nNeighbors` it is clamped to `n - 1` (as in umap-learn) instead of failing, and `transform()` uses the same clamped count.
 - **Dimensionality**: `transform()` rejects points whose dimensionality differs from the training data.
@@ -246,6 +433,8 @@ interface UMAPOptions {
   nComponents?: number;
   /** Neighborhood size, counting the point itself (default: 15) */
   nNeighbors?: number;
+  /** Neighbor count the k-NN search computes, so setParams() can change nNeighbors up to it (default: nNeighbors) */
+  maxNeighbors?: number;
   /** Number of optimization epochs (default: auto — 500 for <= 10k points, 200 otherwise) */
   nEpochs?: number;
   /** Minimum distance in the embedding (default: 0.1) */
@@ -262,6 +451,10 @@ interface UMAPOptions {
   localConnectivity?: number;
   /** 1 = fuzzy union, 0 = fuzzy intersection of the neighbor graphs (default: 1.0) */
   setOpMixRatio?: number;
+  /** Initial embedding: 'spectral', 'random' or n × nComponents positions (default: 'spectral') */
+  init?: UMAPInit;
+  /** SGD backend: 'auto', 'gpu' or 'cpu' (default: 'auto') */
+  backend?: UMAPBackend;
   /** Random seed for reproducible results (default: none → Math.random) */
   seed?: number;
   /** Enable timing instrumentation via console.time/timeEnd (default: false) */
@@ -275,15 +468,44 @@ interface UMAPOptions {
 }
 ```
 
+### `UMAPInit`
+
+```ts
+type UMAPInit = 'spectral' | 'random' | Float32Array;
+```
+
+See [`init`](/guide/configuration#init).
+
+### `UMAPBackend`
+
+```ts
+type UMAPBackend = 'auto' | 'gpu' | 'cpu';
+```
+
+See [`backend`](/guide/configuration#backend).
+
+### `FitOptions`
+
+```ts
+interface FitOptions {
+  onProgress?: ProgressCallback;
+  signal?: AbortSignal;
+}
+```
+
+See [Progress and cancellation](#progress-and-cancellation).
+
 ### `ProgressCallback`
 
 ```ts
-type ProgressCallback = (epoch: number, nEpochs: number) => void;
+type ProgressCallback = (epoch: number, nEpochs: number) => void | boolean;
 ```
 
-A function called after each optimisation epoch. `epoch` is the zero-based
-index of the epoch that just completed; `nEpochs` is the total number of
-epochs. Use these to compute a fraction: `epoch / nEpochs`.
+A function called during optimisation: after every epoch on the CPU, every 10
+epochs on the GPU. `epoch` is the zero-based index of the last completed
+epoch; `nEpochs` is the total number of epochs. Use these to compute a
+fraction: `(epoch + 1) / nEpochs`. Return `false` to stop early and keep the
+partial embedding.
 
 ```ts
 const onProgress: ProgressCallback = (epoch, nEpochs) => {

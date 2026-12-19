@@ -36,7 +36,7 @@ const embedding = await fit(vectors);
 // embedding[i*2+1] → y coordinate of point i
 ```
 
-The function automatically uses WebGPU acceleration when available and silently falls back to CPU otherwise. The algorithm follows [umap-learn](https://github.com/lmcinnes/umap) 0.6.1 with its default settings; options use the same defaults (`nNeighbors` counts the point itself, as there).
+The optimization runs on WebGPU when it is available and the dataset has at least 512 points, and on the CPU otherwise (including if the GPU fails). The algorithm follows [umap-learn](https://github.com/lmcinnes/umap) 0.6.1 with its default settings; options use the same defaults (`nNeighbors` counts the point itself, as there).
 
 ## Train Once, Project Many Times
 
@@ -58,6 +58,50 @@ const projected = await umap.transform(newVectors);
 // Free the WASM k-NN index when you no longer need transform()
 umap.dispose();
 ```
+
+## Real-time Use
+
+For small datasets (hundreds to a few thousand points) you can animate the
+optimization and re-lay out the data instantly when a parameter changes.
+`initializeFit()` computes the k-NN, graph and initial positions; `step()`
+advances the layout a few epochs at a time; `getEmbedding()` reads the
+current positions:
+
+```ts
+import { UMAP } from 'umap-gpu';
+
+const umap = new UMAP({ nNeighbors: 15, maxNeighbors: 50, seed: 42 });
+await umap.initializeFit(vectors);
+
+let busy = false;
+async function frame() {
+  if (!busy && !umap.isFinished) {
+    busy = true;
+    await umap.step(5);                 // 5 epochs per frame
+    draw(await umap.getEmbedding());    // one GPU readback per frame
+    busy = false;
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// A slider changes a parameter: the next step() re-lays out from the
+// current positions, recomputing only what depends on the change.
+minDistSlider.oninput = () => umap.setParams({ minDist: Number(minDistSlider.value) });
+// nNeighbors up to maxNeighbors reuses the cached k-NN search.
+neighborsSlider.oninput = () => umap.setParams({ nNeighbors: Number(neighborsSlider.value) });
+```
+
+`fit()` runs the same machinery to the end and accepts an `AbortSignal` to
+cancel it; a progress callback returning `false` stops early. See
+[Progress and cancellation](/guide/api#progress-and-cancellation).
+
+The `backend` option (`'auto'`, `'gpu'`, `'cpu'`) chooses where the
+optimization runs; `'auto'` uses the GPU from 512 points. See
+[`backend`](/guide/configuration#backend).
+
+A complete demo with sliders lives in `examples/realtime/` in the repository:
+run `npm run dev` there and open the printed URL.
 
 ## Typed-Array Input
 

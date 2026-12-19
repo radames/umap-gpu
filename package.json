@@ -43,7 +43,7 @@
     "demo:build": "vite build --mode demo",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
-    "docs:generate": "bun run build && bunx api-extractor run && bun run docs:build",
+    "docs:generate": "npm run build && api-extractor run && npm run docs:build",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

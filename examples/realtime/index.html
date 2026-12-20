@@ -125,6 +125,15 @@
         <input id="epochsPerFrame" type="range" min="1" max="50" step="1" value="5" />
       </label>
       <label
+        >metric
+        <select id="metric">
+          <option value="euclidean" selected>euclidean</option>
+          <option value="cosine">cosine</option>
+          <option value="correlation">correlation</option>
+          <option value="manhattan">manhattan</option>
+        </select>
+      </label>
+      <label
         >backend
         <select id="backend">
           <option value="auto" selected>auto</option>

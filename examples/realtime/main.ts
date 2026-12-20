@@ -1,12 +1,13 @@
 /**
  * Real-time UMAP demo: the layout is optimized a few epochs per animation
  * frame with `step()`, and slider changes re-lay out the current embedding
- * through `setParams()` without searching neighbors again.
+ * through `setParams()` without searching neighbors again (a metric change
+ * searches again).
  *
  * Served by `npm run dev`; imports the library straight from src/.
  */
 import { UMAP, isWebGPUAvailable } from '../../src/index';
-import type { UMAPBackend } from '../../src/index';
+import type { UMAPBackend, UMAPMetric } from '../../src/index';
 
 /** The exact k-NN is searched once for this many neighbors; the slider stays below it. */
 const MAX_NEIGHBORS = 50;
@@ -69,6 +70,7 @@ const controls = {
   epochsPerFrame: $<HTMLInputElement>('epochsPerFrame'),
 };
 const backendSelect = $<HTMLSelectElement>('backend');
+const metricSelect = $<HTMLSelectElement>('metric');
 const pointsSelect = $<HTMLSelectElement>('points');
 
 const value = (key: keyof typeof controls) => Number(controls[key].value);
@@ -110,6 +112,7 @@ async function load(n: number): Promise<void> {
     minDist: value('minDist'),
     repulsionStrength: value('repulsionStrength'),
     maxNeighbors: MAX_NEIGHBORS,
+    metric: metricSelect.value as UMAPMetric,
     backend: backendSelect.value as UMAPBackend,
     seed: 42,
   });
@@ -231,9 +234,12 @@ function draw(): void {
  * Where the k-NN search of the current model ran. Not part of the public API:
  * the demo reads the model's private stage cache to show it.
  */
+function knnStage(): { metric: string; knn: { backend: string } } | null {
+  type Stage = { metric: string; knn: { backend: string } };
+  return (umap as unknown as { _knnStage?: Stage | null } | null)?._knnStage ?? null;
+}
 function knnBackend(): string {
-  const stage = (umap as unknown as { _knnStage?: { knn: { backend: string } } | null })?._knnStage;
-  return stage?.knn.backend ?? '—';
+  return knnStage()?.knn.backend ?? '—';
 }
 
 function showStatus(): void {
@@ -246,7 +252,7 @@ function showStatus(): void {
   } else if (umap) {
     lines.push(
       `epoch: ${umap.epoch} / ${umap.totalEpochs}${umap.isFinished ? ' (done)' : ''}`,
-      `points: ${labels.length.toLocaleString()} × ${DIM}D (exact k-NN, ${MAX_NEIGHBORS} neighbors)`,
+      `points: ${labels.length.toLocaleString()} × ${DIM}D (exact ${knnStage()?.metric ?? ''} k-NN, ${MAX_NEIGHBORS} neighbors)`,
       `init (k-NN + graph + spectral): ${initMs.toFixed(0)} ms`,
       `step + readback: ${frameMs.toFixed(1)} ms` +
         (readMs > SLOW_READ_MS ? ` (reading every ${SLOW_READ_EVERY} frames)` : ''),
@@ -256,6 +262,7 @@ function showStatus(): void {
   statusEl.textContent = lines.join('\n');
   statusEl.dataset.backend = umap?.activeBackend ?? '';
   statusEl.dataset.knnBackend = knnBackend() === '—' ? '' : knnBackend();
+  statusEl.dataset.knnMetric = knnStage()?.metric ?? '';
   statusEl.dataset.epoch = String(umap?.epoch ?? 0);
 }
 
@@ -272,6 +279,10 @@ for (const key of ['nNeighbors', 'minDist', 'repulsionStrength'] as const) {
 controls.epochsPerFrame.addEventListener('input', showValues);
 backendSelect.addEventListener('change', () =>
   setParams({ backend: backendSelect.value as UMAPBackend })
+);
+// Searches the neighbors again (on the next step()), then re-lays out.
+metricSelect.addEventListener('change', () =>
+  setParams({ metric: metricSelect.value as UMAPMetric })
 );
 pointsSelect.addEventListener('change', () => void load(Number(pointsSelect.value)));
 $('restart').addEventListener('click', () => setParams({ init: 'spectral' }));

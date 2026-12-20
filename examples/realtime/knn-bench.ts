@@ -1,13 +1,14 @@
 /**
  * Times the exact k-NN stage (`computeKnn`) on each backend, and the whole
  * `initializeFit()` (k-NN + graph + spectral init). Click "Run" for a default
- * table, or call `window.kb.knn(...)` / `window.kb.init(...)` from a script.
+ * table, or call `window.kb.knn(...)` / `window.kb.init(...)` from a script
+ * (both take an optional metric, default 'euclidean').
  *
  * Used to choose `AUTO_GPU_KNN_MIN_WORK` (src/knn.ts).
  */
 import { UMAP } from '../../src/index';
 import { computeKnn, flattenRows, knnWork } from '../../src/knn';
-import type { UMAPBackend } from '../../src/index';
+import type { UMAPBackend, UMAPMetric } from '../../src/index';
 
 function mulberry32(seed: number): () => number {
   return () => {
@@ -37,15 +38,22 @@ const median = (a: number[]) => [...a].sort((x, y) => x - y)[Math.floor(a.length
 const round = (x: number) => Math.round(x * 10) / 10;
 
 /** Median time of `reps` searches for `k` neighbors (after one untimed warm-up). */
-async function knn(n: number, dim: number, k: number, backend: UMAPBackend, reps = 3) {
+async function knn(
+  n: number,
+  dim: number,
+  k: number,
+  backend: UMAPBackend,
+  reps = 3,
+  metric: UMAPMetric = 'euclidean'
+) {
   const train = flattenRows(blobs(n, dim), dim);
   const t0 = performance.now();
-  const first = await computeKnn({ train, n, dim, k, backend });
+  const first = await computeKnn({ train, n, dim, k, backend, metric });
   const firstMs = performance.now() - t0;
   const times: number[] = [];
   for (let r = 0; r < reps; r++) {
     const t = performance.now();
-    await computeKnn({ train, n, dim, k, backend });
+    await computeKnn({ train, n, dim, k, backend, metric });
     times.push(performance.now() - t);
   }
   return {
@@ -53,6 +61,7 @@ async function knn(n: number, dim: number, k: number, backend: UMAPBackend, reps
     dim,
     k,
     backend,
+    metric,
     ran: first.backend,
     work: knnWork(n, dim, null),
     firstMs: round(firstMs),
@@ -61,14 +70,20 @@ async function knn(n: number, dim: number, k: number, backend: UMAPBackend, reps
 }
 
 /** Time of `initializeFit()` (k-NN + graph + spectral init), as in the demo. */
-async function init(n: number, dim: number, backend: UMAPBackend, maxNeighbors = 50) {
+async function init(
+  n: number,
+  dim: number,
+  backend: UMAPBackend,
+  maxNeighbors = 50,
+  metric: UMAPMetric = 'euclidean'
+) {
   const data = blobs(n, dim);
-  const umap = new UMAP({ nNeighbors: 15, maxNeighbors, backend, seed: 42 });
+  const umap = new UMAP({ nNeighbors: 15, maxNeighbors, backend, seed: 42, metric });
   const t = performance.now();
   await umap.initializeFit(data);
   const ms = performance.now() - t;
   umap.dispose();
-  return { n, dim, backend, ms: round(ms) };
+  return { n, dim, backend, metric, ms: round(ms) };
 }
 
 const kb = { knn, init };

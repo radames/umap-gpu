@@ -140,7 +140,7 @@ previous model (embedding, training data, cached stages) stays as it was. See [P
 
 Project new (unseen) `vectors` into the embedding space learned by `fit()`. The training embedding is kept fixed; only the new-point positions are optimised.
 
-As in umap-learn, each new point starts at the weighted mean of its training neighbors' positions (or exactly on a training point it duplicates), then runs 100 epochs of SGD (30 above 10,000 new points, or `nEpochs / 3` when `nEpochs` is set) at a quarter of `learningRate`, always on the CPU. The neighbors come from an exact search among the training points, on the GPU or the CPU as [`backend`](/guide/configuration#backend) decides for `m × n × dim` work (`m` new points, `n` training points).
+As in umap-learn, each new point starts at the weighted mean of its training neighbors' positions (or exactly on a training point it duplicates), then runs 100 epochs of SGD (30 above 10,000 new points, or `nEpochs / 3` when `nEpochs` is set) at a quarter of `learningRate`, always on the CPU. The neighbors come from an exact search among the training points, with the metric of the fit, on the GPU or the CPU as [`backend`](/guide/configuration#backend) decides for `m × n × dim` work (`m` new points, `n` training points).
 
 ```ts
 async transform(vectors: UMAPInput, normalize?: boolean): Promise<Float32Array>
@@ -215,6 +215,7 @@ setParams(opts: UMAPOptions): this
 | `minDist`, `spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`, `backend`, `init` | layout only                                           |
 | `localConnectivity`, `setOpMixRatio`, `nNeighbors` up to the neighbor count already searched                                | fuzzy graph + layout                                  |
 | `nNeighbors` above the count already searched (see [`maxNeighbors`](/guide/configuration#maxneighbors))                     | k-NN + graph + layout                                 |
+| `metric`                                                                                                                    | k-NN + graph + layout                                 |
 | `seed`                                                                                                                      | nothing: the random stream restarts from the new seed |
 | `debug`                                                                                                                     | nothing                                               |
 
@@ -351,7 +352,7 @@ try {
 
 Invalid input fails fast with a descriptive `Error`:
 
-- **Options** (checked by the constructor and by `setParams()`): `nComponents` must be a positive integer, `nNeighbors` an integer `>= 2`, `maxNeighbors` (if set) an integer `>= 2`, `nEpochs` a non-negative integer, `spread > 0`, `0 <= minDist <= spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate` and `localConnectivity` finite and `>= 0`, `0 <= setOpMixRatio <= 1`, `backend` one of `'auto'`, `'gpu'`, `'cpu'`, and `init` `'spectral'`, `'random'` or a `Float32Array` of finite values.
+- **Options** (checked by the constructor and by `setParams()`): `nComponents` must be a positive integer, `nNeighbors` an integer `>= 2`, `maxNeighbors` (if set) an integer `>= 2`, `metric` one of `'euclidean'`, `'cosine'`, `'correlation'`, `'manhattan'`, `nEpochs` a non-negative integer, `spread > 0`, `0 <= minDist <= spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate` and `localConnectivity` finite and `>= 0`, `0 <= setOpMixRatio <= 1`, `backend` one of `'auto'`, `'gpu'`, `'cpu'`, and `init` `'spectral'`, `'random'` or a `Float32Array` of finite values.
 - **`init` shape**: an array `init` must hold `n × nComponents` values; this is checked when the layout starts (`fit()`, `initializeFit()`, `step()`), and by `setParams()` when the model already has data.
 - **Input** (checked by `fit()` and `transform()`): empty input, rows of different lengths, zero-length rows, `NaN` / `±Infinity` values, and values beyond the float32 range (about `±3.4e38`; data is processed as float32) are rejected. For `{ data, dim }`, `dim` must be a positive integer that divides `data.length`.
 - **Point count**: `fit()` needs at least 2 points. `nNeighbors` counts the point itself; when `n <= nNeighbors` it is clamped to `n - 1` (as in umap-learn) instead of failing, and `transform()` uses the same clamped count.
@@ -435,6 +436,8 @@ interface UMAPOptions {
   nNeighbors?: number;
   /** Neighbor count the k-NN search computes, so setParams() can change nNeighbors up to it (default: nNeighbors) */
   maxNeighbors?: number;
+  /** Distance between input points: 'euclidean', 'cosine', 'correlation' or 'manhattan' (default: 'euclidean') */
+  metric?: UMAPMetric;
   /** Number of optimization epochs (default: auto — 500 for <= 10k points, 200 otherwise) */
   nEpochs?: number;
   /** Minimum distance in the embedding (default: 0.1) */
@@ -469,6 +472,14 @@ type UMAPInit = 'spectral' | 'random' | Float32Array;
 ```
 
 See [`init`](/guide/configuration#init).
+
+### `UMAPMetric`
+
+```ts
+type UMAPMetric = 'euclidean' | 'cosine' | 'correlation' | 'manhattan';
+```
+
+See [`metric`](/guide/configuration#metric).
 
 ### `UMAPBackend`
 

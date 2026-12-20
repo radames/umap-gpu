@@ -1,14 +1,15 @@
 /**
  * Exact k-nearest neighbors on WebGPU (`shaders/knn.wgsl`).
  *
- * Same output convention as `fallback/cpu-knn.ts`, except that the squared
- * distances are float32: row `i` is `[i * k, (i + 1) * k)`, self first at
- * distance 0 when the queries are the training rows, the others sorted by
+ * Same output convention as `fallback/cpu-knn.ts`, except that the distances
+ * are accumulated in float32: row `i` is `[i * k, (i + 1) * k)`, self first
+ * at distance 0 when the queries are the training rows, the others sorted by
  * (distance, index).
  *
  * @internal
  */
 import { getKnnPipeline } from './device.js';
+import type { KnnKernel } from '../metric.js';
 
 /** Row-major matrix of `n` rows zero-padded to `dim4 * 4` floats (a multiple of 16). @internal */
 export interface PackedRows {
@@ -18,10 +19,11 @@ export interface PackedRows {
   dim4: number;
 }
 
-/** Squared-distance k-NN lists, row-major `nQueries × k`. @internal */
+/** k-NN lists, row-major `nQueries × k`. @internal */
 export interface GpuKnnResult {
   indices: Uint32Array;
-  sqDistances: Float32Array;
+  /** Squared Euclidean distances, or Manhattan distances (see `GpuKnnOptions.kernel`). */
+  dists: Float32Array;
 }
 
 /** Pad the `n × dim` row-major matrix `data` to rows of a multiple of 16 floats. @internal */
@@ -47,6 +49,8 @@ export function gpuKnnMaxBufferBytes(nTrain: number, nQueries: number, dim: numb
 
 /** @internal */
 export interface GpuKnnOptions {
+  /** Distance summed over the coordinates (default: `'sqeuclidean'`). */
+  kernel?: KnnKernel;
   /**
    * Upper bound on `queries · trainRows · dim4` per submitted dispatch, so
    * that no single command buffer runs long enough to trip a GPU watchdog.
@@ -94,7 +98,7 @@ export async function gpuKnn(
     );
   }
 
-  const pipeline = await getKnnPipeline(device);
+  const pipeline = await getKnnPipeline(device, opts.kernel ?? 'sqeuclidean');
 
   // Everything from here to the last submit is synchronous, so the error
   // scopes catch only this function's calls.
@@ -189,8 +193,8 @@ export async function gpuKnn(
     await mapped;
     const [idxRead, distRead] = readBuffers!;
     const indices = new Uint32Array(idxRead.getMappedRange().slice(0));
-    const sqDistances = new Float32Array(distRead.getMappedRange().slice(0));
-    return { indices, sqDistances };
+    const dists = new Float32Array(distRead.getMappedRange().slice(0));
+    return { indices, dists };
   } finally {
     for (const b of owned) b.destroy();
   }

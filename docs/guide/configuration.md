@@ -7,6 +7,7 @@ interface UMAPOptions {
   nComponents?: number;
   nNeighbors?: number;
   maxNeighbors?: number;
+  metric?: 'euclidean' | 'cosine' | 'correlation' | 'manhattan';
   nEpochs?: number;
   minDist?: number;
   spread?: number;
@@ -39,6 +40,35 @@ The number of dimensions in the output embedding. Use `2` for 2D scatter plots, 
 The size of the local neighborhood used when constructing the fuzzy topological representation. As in umap-learn, the count includes the point itself: `15` links each point to its 14 nearest other points. Higher values produce a more global view of the data structure; lower values focus on local structure.
 
 Typical range: `5` – `50`. Must be an integer `>= 2`. When the dataset has `n <= nNeighbors` points, `n - 1` is used instead.
+
+### `metric`
+
+- **Type**: `'euclidean' | 'cosine' | 'correlation' | 'manhattan'`
+- **Default**: `'euclidean'`
+
+The distance between input points that the nearest-neighbor search uses, with
+umap-learn's definitions. The embedding itself is always laid out with
+Euclidean distances.
+
+- `'euclidean'` — straight-line distance; the default for coordinates and
+  features on comparable scales.
+- `'cosine'` — `1 - cos θ`, in `[0, 2]`: use it when only a vector's
+  direction matters, such as text or image embeddings.
+- `'correlation'` — `1 - r`, the Pearson correlation of the two rows: cosine
+  after subtracting each row's mean, for profiles where each row's offset and
+  scale should not matter.
+- `'manhattan'` — sum of absolute differences: use it for counts or features
+  that add up independently, where one large difference should not dominate.
+
+As in umap-learn, a zero vector (under correlation, a constant row) is at
+distance 0 from another one and 1 from every other row. Cosine and
+correlation are computed from float32 unit vectors, accurate to about
+`1e-7`. umap-learn also drops neighbors at distance 2 (exactly opposite
+vectors) under cosine and correlation; here they keep their weight.
+
+All four metrics run on the GPU and the CPU, for `fit()` and `transform()`;
+`transform()` uses the metric the model was fitted with. Changing `metric`
+with `setParams()` runs the search again.
 
 ### `nEpochs`
 
@@ -166,8 +196,8 @@ target hardware.
 
 ## Nearest neighbors
 
-The k-NN search is exact (Euclidean brute force): every pair of points is
-compared, so there is no index to tune and no approximation. umap-learn is
+The k-NN search is exact (brute force under [`metric`](#metric)): every pair
+of points is compared, so there is no index to tune and no approximation. umap-learn is
 exact below 4,096 points and uses approximate NN-descent above, so on larger
 datasets this graph can differ slightly from (and is at least as accurate as)
 umap-learn's. Data is processed as float32. The GPU accumulates squared
@@ -198,15 +228,21 @@ the first device request and shader compilation (up to about 140 ms on the
 first call). Time `examples/realtime/knn-bench.html` (`npm run dev`) on your
 own hardware.
 
+The metric does not change these times. On the same machine, at 2,000 × 32
+and 10,000 × 32, cosine, correlation and Manhattan searches were within 6% of
+Euclidean on both backends in Chrome 159, Firefox 162 and WebKit (for example
+Chrome GPU 17 / 74 ms, Chrome CPU 96–103 ms / 2.3–2.4 s for every metric).
+
 The CPU search is practical up to a few thousand points at hundreds of
 dimensions, or around ten thousand at tens of dimensions; it runs on the main
 thread but yields every 50 ms. Beyond that, use WebGPU. The GPU search needs
 the training data (`n × dim` float32, rounded up to a multiple of 16 values
-per row) and the neighbor lists (`n × maxNeighbors`, 8 bytes each) to fit
+per row; cosine and correlation add one column when a row has zero norm) and the neighbor lists (`n × maxNeighbors`, 8 bytes each) to fit
 within the device's storage-buffer limit (often 128 MiB to 4 GiB); otherwise
 `'auto'` falls back to the CPU and `'gpu'` rejects with the sizes involved.
-Values whose squared distances would overflow float32 are handled the same
-way.
+Values whose squared (or, for `'manhattan'`, absolute) distances would
+overflow float32 are handled the same way; cosine and correlation search unit
+vectors, which cannot overflow.
 
 ## Advanced Options
 
@@ -254,7 +290,7 @@ on them: layout options (`minDist`, `spread`, `learningRate`,
 `repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`,
 `backend`, `init`) re-run the layout; `nNeighbors` (up to `maxNeighbors`),
 `localConnectivity` and `setOpMixRatio` also rebuild the fuzzy graph from the
-cached k-NN; a larger `nNeighbors` searches again. See
+cached k-NN; a larger `nNeighbors` or a different `metric` searches again. See
 [`setParams()`](/guide/api#setparams-opts).
 
 ## Example: Full Configuration

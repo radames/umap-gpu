@@ -9,6 +9,8 @@ import type { UMAPInput } from './input.js';
 import type { FuzzyGraph } from './fuzzy-set.js';
 import { LayoutRun } from './layout-run.js';
 import type { UMAPBackend } from './layout-run.js';
+import { METRICS } from './metric.js';
+import type { UMAPMetric } from './metric.js';
 
 /**
  * How the embedding is initialised before SGD:
@@ -38,6 +40,12 @@ export interface UMAPOptions {
    * (default: `nNeighbors`).
    */
   maxNeighbors?: number;
+  /**
+   * Distance between input points for the k-NN search (default:
+   * `'euclidean'`). See {@link UMAPMetric}. The embedding is always laid out
+   * with Euclidean distances.
+   */
+  metric?: UMAPMetric;
   /** Number of optimization epochs (default: auto based on dataset size) */
   nEpochs?: number;
   /** Minimum distance in the embedding (default: 0.1) */
@@ -238,6 +246,7 @@ interface Params {
   nComponents: number;
   nNeighbors: number;
   maxNeighbors: number;
+  metric: UMAPMetric;
   nEpochs: number | undefined;
   minDist: number;
   spread: number;
@@ -259,6 +268,7 @@ function resolveParams(opts: UMAPOptions): Params {
     nComponents: opts.nComponents ?? 2,
     nNeighbors: opts.nNeighbors ?? 15,
     maxNeighbors: opts.maxNeighbors ?? 0,
+    metric: opts.metric ?? 'euclidean',
     nEpochs: opts.nEpochs,
     minDist: opts.minDist ?? 0.1,
     spread: opts.spread ?? 1.0,
@@ -317,6 +327,11 @@ function resolveParams(opts: UMAPOptions): Params {
       `UMAP: init must be 'spectral', 'random' or a Float32Array, got ${String(p.init)}`
     );
   }
+  if (!METRICS.includes(p.metric)) {
+    throw new Error(
+      `UMAP: metric must be 'euclidean', 'cosine', 'correlation' or 'manhattan', got ${String(p.metric)}`
+    );
+  }
   if (!BACKENDS.includes(p.backend)) {
     throw new Error(`UMAP: backend must be 'auto', 'gpu' or 'cpu', got ${String(p.backend)}`);
   }
@@ -339,11 +354,15 @@ function layoutKey(p: Params): string {
 
 /**
  * Cached k-NN stage: a float32 copy of the training data (searched again by
- * `transform()` and by a wider k-NN) and its exact neighbor lists.
+ * `transform()`, by a wider k-NN and by a search with another metric) and its
+ * exact neighbor lists. Only the data as given is kept: cosine and
+ * correlation searches build their unit rows for each search.
  */
 interface KnnStage {
   /** Row-major `n × dim` copy of the data. */
   data: Float32Array;
+  /** Metric of the neighbor lists. */
+  metric: UMAPMetric;
   /** Row views of `data`. */
   rows: Float32Array[];
   n: number;
@@ -500,7 +519,7 @@ export class UMAP {
    * - `nNeighbors` (up to the neighbor count already searched, see
    *   `maxNeighbors`), `localConnectivity`, `setOpMixRatio` → graph + layout;
    * - `nNeighbors` above it, or `maxNeighbors` above it when nNeighbors needs
-   *   it → k-NN + graph + layout;
+   *   it, or `metric` → k-NN + graph + layout;
    * - `seed` restarts the random stream; `debug` takes effect immediately.
    *
    * A re-run layout starts from the current embedding (a warm start), so
@@ -702,8 +721,9 @@ export class UMAP {
    * Uses the options the current training embedding was laid out with.
    *
    * The new points' neighbors are found by exact search among the training
-   * points, on the backend of those options (`'auto'`: the GPU for large
-   * batches, see {@link UMAPBackend}); the optimization runs on the CPU.
+   * points, with the metric of the training neighbors, on the backend of
+   * those options (`'auto'`: the GPU for large batches, see
+   * {@link UMAPBackend}); the optimization runs on the CPU.
    *
    * @param normalize - When `true`, min-max normalise each dimension of the
    *   returned embedding to [0, 1].  The stored training embedding is never
@@ -738,6 +758,7 @@ export class UMAP {
       k,
       queries: flattenRows(rows, knnStage.dim),
       backend: p.backend,
+      metric: knnStage.metric,
     });
     if (p.debug) {
       console.timeEnd('knn');
@@ -857,7 +878,7 @@ export class UMAP {
 
   private _knnValid(p: Params): boolean {
     const s = this._knnStage;
-    return !!s && Math.min(p.nNeighbors, s.n - 1) <= s.k;
+    return !!s && s.metric === p.metric && Math.min(p.nNeighbors, s.n - 1) <= s.k;
   }
 
   private _graphValid(p: Params, knn: KnnStage): boolean {
@@ -903,12 +924,13 @@ export class UMAP {
   ): Promise<KnnStage> {
     const k = Math.min(p.maxNeighbors, n - 1);
     if (p.debug) console.time('knn');
-    const knn = await computeKnn({ train: data, n, dim, k, backend: p.backend, signal });
+    const { metric } = p;
+    const knn = await computeKnn({ train: data, n, dim, k, backend: p.backend, metric, signal });
     if (p.debug) {
       console.timeEnd('knn');
-      console.log(`UMAP: k-NN ran on the ${knn.backend.toUpperCase()}`);
+      console.log(`UMAP: k-NN (${metric}) ran on the ${knn.backend.toUpperCase()}`);
     }
-    return { data, rows: rowViews(data, n, dim), n, dim, k, knn };
+    return { data, metric, rows: rowViews(data, n, dim), n, dim, k, knn };
   }
 
   /**
@@ -970,7 +992,7 @@ export class UMAP {
     } else {
       // Spectral initial embedding, scaled into [0, 10].
       if (p.debug) console.time('init');
-      initial = spectralInit(pruned, n, nc, this._rng, graph.knn.rows);
+      initial = spectralInit(pruned, n, nc, this._rng, graph.knn.rows, graph.knn.metric);
       if (p.debug) console.timeEnd('init');
     }
 

@@ -105,6 +105,7 @@ const umap = new UMAP({
   nComponents: 2, // output dimensions          (default: 2)
   nNeighbors: 15, // neighborhood size, counting the point itself (default: 15)
   maxNeighbors: 50, // neighbors the k-NN search computes, for setParams() (default: nNeighbors)
+  metric: 'euclidean', // input distance: 'euclidean' | 'cosine' | 'correlation' | 'manhattan' (default: 'euclidean')
   nEpochs: 500, // SGD iterations             (default: auto — 500 for <=10k points, 200 otherwise)
   minDist: 0.1, // min distance in embedding  (default: 0.1)
   spread: 1.0, // scale of the embedding     (default: 1.0)
@@ -122,6 +123,8 @@ const umap = new UMAP({
 // Same options work with the functional API
 const embedding = await fit(vectors, { nNeighbors: 15, minDist: 0.05 });
 ```
+
+`metric` sets the distance between input points, with umap-learn's definitions; the embedding itself is always Euclidean. Use `'cosine'` when only the direction of a vector matters (text and image embeddings), `'correlation'` when each row's offset and scale should also be ignored, and `'manhattan'` for sums of per-feature differences such as counts. All four run on both backends.
 
 ## Check GPU availability
 

@@ -26,7 +26,9 @@ import {
   type FuzzyGraph,
 } from '../fuzzy-set';
 import { computeEpochsPerSample, findAB, pruneGraph } from '../umap';
-import { spectralInit, spectralLayout } from '../spectral-init';
+import { componentLayout, spectralInit, spectralLayout } from '../spectral-init';
+import { computeKnn } from '../knn';
+import { metricDistance, type UMAPMetric } from '../metric';
 import { cpuSgd } from '../fallback/cpu-sgd';
 import { makeRng } from '../rng';
 import { exactKnn, knnPreservation, rowsOf, trustworthiness } from './test-helpers';
@@ -58,6 +60,21 @@ interface Fixture {
   spectralLarge: { data: number[][]; layout: number[][] };
   ab: Array<{ minDist: number; spread: number; a: number; b: number }>;
   quality: Array<{ seed: number; trustworthiness: number; knnPreservation: number }>;
+  metrics: Record<
+    'cosine' | 'correlation' | 'manhattan',
+    {
+      knnIndices: number[][];
+      knnDistances: number[][];
+      sigmas: number[];
+      rhos: number[];
+      graph: Required<Coo>;
+    }
+  >;
+  degenerate: { data: number[][] } & Record<'cosine' | 'correlation' | 'manhattan', number[][]>;
+  componentLayout: {
+    labels: number[];
+    cases: Record<UMAPMetric, { data: number[][]; layout: number[][] }>;
+  };
 }
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -263,4 +280,99 @@ describe(`umap-learn ${fx.umapLearnVersion} parity: embedding quality (CPU)`, ()
       10
     );
   });
+});
+
+describe(`umap-learn ${fx.umapLearnVersion} parity: metrics`, () => {
+  const metrics = ['cosine', 'correlation', 'manhattan'] as const;
+  const dim = fx.data[0].length;
+  const flat = Float32Array.from(fx.data.flat());
+
+  /**
+   * Cosine and correlation distances come from unit rows stored in float32:
+   * about 1e-7 absolute error (umap-learn computes them in float32 too). The
+   * Manhattan sum is float64 here, float32 in numba.
+   */
+  const DIST_TOL: Record<(typeof metrics)[number], { rel: number; floor: number }> = {
+    cosine: { rel: 1e-5, floor: 1e-2 },
+    correlation: { rel: 1e-5, floor: 1e-2 },
+    manhattan: { rel: 1e-6, floor: 1 },
+  };
+
+  for (const metric of metrics) {
+    describe(metric, () => {
+      const ref = fx.metrics[metric];
+
+      it("exact k-NN (CPU) matches the neighbors of umap-learn's distance matrix", async () => {
+        const knn = await computeKnn({ train: flat, n, dim, k, backend: 'cpu', metric });
+        expect(Array.from(knn.indices)).toEqual(ref.knnIndices.flat());
+        const { rel, floor } = DIST_TOL[metric];
+        expect(maxRelErr(knn.distances, ref.knnDistances.flat(), floor)).toBeLessThan(rel);
+      });
+
+      it('sigmas, rhos and the fuzzy graph match', async () => {
+        const { sigmas, rhos } = smoothKnnDist(ref.knnDistances, k);
+        expect(maxRelErr(rhos, ref.rhos)).toBeLessThan(1e-7);
+        expect(maxRelErr(sigmas, ref.sigmas)).toBeLessThan(SIGMA_TOL);
+        const fromFixture = computeFuzzySimplicialSet(ref.knnIndices, ref.knnDistances, k);
+        expect(Array.from(fromFixture.rows)).toEqual(ref.graph.rows);
+        expect(Array.from(fromFixture.cols)).toEqual(ref.graph.cols);
+        expect(maxRelErr(fromFixture.vals, ref.graph.vals)).toBeLessThan(SIGMA_TOL);
+
+        // From our own search: the distance error carries into the weights.
+        const knn = await computeKnn({ train: flat, n, dim, k, backend: 'cpu', metric });
+        const g = computeFuzzySimplicialSet(
+          Array.from({ length: n }, (_, i) => knn.indices.subarray(i * k, (i + 1) * k)),
+          rowsOf(knn.distances, k),
+          k
+        );
+        expect(Array.from(g.rows)).toEqual(ref.graph.rows);
+        expect(Array.from(g.cols)).toEqual(ref.graph.cols);
+        expect(maxRelErr(g.vals, ref.graph.vals, 1e-3)).toBeLessThan(1e-3);
+      });
+
+      it('degenerate rows (zero norm, constant, parallel, opposite) match', () => {
+        const { data } = fx.degenerate;
+        for (let i = 0; i < data.length; i++) {
+          for (let j = 0; j < data.length; j++) {
+            const want = fx.degenerate[metric][i][j];
+            expect(Math.abs(metricDistance(data[i], data[j], metric) - want)).toBeLessThan(1e-6);
+          }
+        }
+      });
+    });
+  }
+
+  it("degenerate rows: the k-NN search gives umap-learn's distances", async () => {
+    const { data } = fx.degenerate;
+    const m = data.length;
+    for (const metric of metrics) {
+      const knn = await computeKnn({
+        train: Float32Array.from(data.flat()),
+        n: m,
+        dim: data[0].length,
+        k: m,
+        backend: 'cpu',
+        metric,
+      });
+      for (let i = 0; i < m; i++) {
+        for (let c = 0; c < m; c++) {
+          const j = knn.indices[i * m + c];
+          const want = fx.degenerate[metric][i][j];
+          expect(Math.abs(knn.distances[i * m + c] - want)).toBeLessThan(1e-6);
+        }
+      }
+    }
+  });
+
+  for (const metric of ['euclidean', ...metrics] as const) {
+    it(`component_layout (${metric}) matches sklearn's SpectralEmbedding of the centroids`, () => {
+      const { data, layout } = fx.componentLayout.cases[metric];
+      const labels = Int32Array.from(fx.componentLayout.labels);
+      const ours = componentLayout(data, layout.length, labels, 2, makeRng(0), metric);
+      // umap-learn averages float32 rows in float32 (numpy mean), the port in
+      // float64: the centroids differ by float32 rounding, which the angular
+      // distances amplify to a few 1e-6.
+      expect(maxRelErr(ours, layout.flat(), 1e-2)).toBeLessThan(1e-5);
+    });
+  }
 });

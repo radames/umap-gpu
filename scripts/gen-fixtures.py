@@ -24,7 +24,15 @@ small data), and records:
     which has two connected components, and for a larger connected graph,
   * trustworthiness / k-NN preservation of full umap-learn embeddings
     (several seeds), as the quality baseline. Embedding coordinates are not
-    stored: different RNGs make them incomparable.
+    stored: different RNGs make them incomparable,
+  * for the cosine, correlation and manhattan metrics, on the same dataset:
+    the exact k-NN umap-learn's small-data path computes (its own distance
+    functions, then fuzzy_simplicial_set on the distance matrix), sigmas /
+    rhos and the symmetrized graph, checked against UMAP(metric=...).fit,
+  * umap-learn's distances between rows with zero norm (and constant rows
+    under correlation) and other rows,
+  * component_layout (the meta-layout of a graph with more than 2 * dim
+    components) under each metric.
 """
 
 import json
@@ -34,8 +42,9 @@ import numpy as np
 import scipy.sparse
 import scipy.sparse.csgraph
 import umap
+import umap.distances as dist
 from sklearn.manifold import trustworthiness
-from umap.spectral import spectral_layout
+from umap.spectral import component_layout, spectral_layout
 from umap.umap_ import (
     compute_membership_strengths,
     find_ab_params,
@@ -99,6 +108,95 @@ def knn_preservation(X, emb, k):
 
     a, b = knn(X), knn(emb)
     return float(np.mean([len(set(a[i]) & set(b[i])) / k for i in range(len(X))]))
+
+
+METRICS = ["cosine", "correlation", "manhattan"]
+
+
+def metric_graph(X, metric):
+    """umap-learn's small-data path (UMAP.fit below 4,096 points) for
+    `metric`: the full distance matrix from its own distance function, then
+    fuzzy_simplicial_set on it as a precomputed metric."""
+    X32 = X.astype(np.float32)
+    dmat = dist.numba_aware_pairwise_distances(X32, metric=dist.named_distances[metric])
+    # No neighbor at the disconnection distance (2 for cosine and correlation),
+    # which umap-learn would drop from the graph: the TS port keeps them.
+    assert not np.any(dmat >= umap.umap_.DISCONNECTION_DISTANCES.get(metric, np.inf))
+    assert np.all(np.diag(dmat) == 0)
+    # Neighbors as fuzzy_simplicial_set selects them (stable sort: self first).
+    knn_idx = np.stack([np.argsort(r, kind="mergesort")[:N_NEIGHBORS] for r in dmat])
+    knn_dist = np.take_along_axis(dmat, knn_idx, axis=1)
+    assert np.all(knn_idx[:, 0] == np.arange(len(X)))
+    # No near-ties among the first N_NEIGHBORS + 1: the float32 search must
+    # find the same lists.
+    srt = np.sort(dmat, axis=1)[:, : N_NEIGHBORS + 1]
+    assert np.min(np.diff(srt[:, 1:], axis=1) / srt[:, 2:]) > 1e-5
+    g, sigmas, rhos = fuzzy_simplicial_set(
+        dmat, N_NEIGHBORS, np.random.RandomState(0), "precomputed"
+    )
+    # The same graph as the estimator builds.
+    ref = umap.UMAP(
+        n_neighbors=N_NEIGHBORS, metric=metric, random_state=0, n_epochs=1,
+        compatibility_layout=True,
+    ).fit(X)
+    assert abs(ref.graph_ - g).max() == 0
+    return {
+        "knnIndices": knn_idx.astype(np.int32).tolist(),
+        "knnDistances": [f32(r) for r in knn_dist],
+        "sigmas": f32(sigmas),
+        "rhos": f32(rhos),
+        "graph": coo_sorted(g),
+    }
+
+
+def degenerate_distances():
+    """umap-learn's distances among rows with zero norm, constant rows,
+    parallel and opposite rows."""
+    D = np.array(
+        [
+            [0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0],
+            [1, 2, 3, 4, 5],
+            [2, 4, 6, 8, 10],
+            [3, 3, 3, 3, 3],
+            [-1, -2, -3, -4, -5],
+            [0.5, -1, 2, 0, 1.5],
+            [7, 7, 7, 7, 7],
+            [5, 4, 3, 2, 1],
+        ],
+        dtype=np.float32,
+    )
+    out = {"data": D.astype(np.float64).tolist()}
+    for metric in METRICS:
+        dmat = dist.numba_aware_pairwise_distances(D, metric=dist.named_distances[metric])
+        out[metric] = [[float(v) for v in r] for r in dmat]
+    return out
+
+
+def component_layouts():
+    """component_layout for 6 components (more than 2 * dim, so umap-learn
+    lays out the centroids spectrally), with the metric UMAP.fit passes (its
+    numba distance function). The spread of the centres is chosen per metric
+    so that the affinities exp(-d^2) are neither all ~0 nor all ~1."""
+    labels = np.repeat(np.arange(6), 15)
+    out = {"labels": labels.tolist(), "cases": {}}
+    spread = {"euclidean": 0.3, "manhattan": 0.12, "cosine": 1.0, "correlation": 1.0}
+    for metric in ["euclidean"] + METRICS:
+        rs = np.random.RandomState(3)
+        centers = rs.normal(scale=spread[metric], size=(6, 8))
+        X = np.round(
+            np.concatenate([c + 0.1 * spread[metric] * rs.normal(size=(15, 8)) for c in centers]),
+            6,
+        )
+        meta = component_layout(
+            X.astype(np.float32), 6, labels, 2, np.random.RandomState(0),
+            metric=dist.named_distances[metric],
+        )
+        out["cases"][metric] = {
+            "data": X.tolist(),
+            "layout": [[float(v) for v in r] for r in meta],
+        }
+    return out
 
 
 def main():
@@ -227,6 +325,10 @@ def main():
         },
         "ab": ab,
         "quality": quality,
+        # Same dataset, other metrics.
+        "metrics": {m: metric_graph(X, m) for m in METRICS},
+        "degenerate": degenerate_distances(),
+        "componentLayout": component_layouts(),
     }
     with open(OUT, "w") as f:
         json.dump(fixture, f, separators=(",", ":"))

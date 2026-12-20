@@ -7,6 +7,7 @@
 import sgdShaderCode from './shaders/sgd.wgsl?raw';
 import applyForcesShaderCode from './shaders/apply-forces.wgsl?raw';
 import knnShaderCode from './shaders/knn.wgsl?raw';
+import type { KnnKernel } from '../metric.js';
 
 let cachedDevice: GPUDevice | null = null;
 let pendingDevice: Promise<GPUDevice | null> | null = null;
@@ -85,30 +86,53 @@ export function getSgdPipelines(device: GPUDevice): Promise<SgdPipelines> {
   return entry;
 }
 
-const knnPipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
+const knnPipelineCache = new WeakMap<GPUDevice, Map<KnnKernel, Promise<GPUComputePipeline>>>();
 
 /**
- * The exact k-NN compute pipeline for `device`, compiled once per device like
- * the SGD pipelines (and dropped on device loss or compilation failure).
+ * The exact k-NN compute pipeline for `device` and `kernel`, compiled once
+ * per device and kernel like the SGD pipelines (and dropped on device loss
+ * or compilation failure). Both kernels come from `knn.wgsl`; the Manhattan
+ * one sets its `MANHATTAN` pipeline constant.
  *
  * @internal
  */
-export function getKnnPipeline(device: GPUDevice): Promise<GPUComputePipeline> {
-  let entry = knnPipelineCache.get(device);
+export function getKnnPipeline(
+  device: GPUDevice,
+  kernel: KnnKernel = 'sqeuclidean'
+): Promise<GPUComputePipeline> {
+  let pipelines = knnPipelineCache.get(device);
+  if (!pipelines) {
+    pipelines = new Map();
+    knnPipelineCache.set(device, pipelines);
+  }
+  const cache = pipelines;
+  let entry = cache.get(kernel);
   if (!entry) {
-    entry = createPipeline(device, knnShaderCode);
-    knnPipelineCache.set(device, entry);
+    entry = createPipeline(
+      device,
+      knnShaderCode,
+      kernel === 'manhattan' ? { MANHATTAN: 1 } : undefined
+    );
+    cache.set(kernel, entry);
     entry.catch(() => {
-      if (knnPipelineCache.get(device) === entry) knnPipelineCache.delete(device);
+      if (cache.get(kernel) === entry) cache.delete(kernel);
     });
   }
   return entry;
 }
 
-function createPipeline(device: GPUDevice, code: string): Promise<GPUComputePipeline> {
+function createPipeline(
+  device: GPUDevice,
+  code: string,
+  constants?: Record<string, number>
+): Promise<GPUComputePipeline> {
   const descriptor: GPUComputePipelineDescriptor = {
     layout: 'auto',
-    compute: { module: device.createShaderModule({ code }), entryPoint: 'main' },
+    compute: {
+      module: device.createShaderModule({ code }),
+      entryPoint: 'main',
+      ...(constants ? { constants } : {}),
+    },
   };
   // The async variant compiles without blocking the main thread.
   return typeof device.createComputePipelineAsync === 'function'

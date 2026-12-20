@@ -1,4 +1,6 @@
 import type { FuzzyGraph } from './fuzzy-set.js';
+import { metricDistance } from './metric.js';
+import type { UMAPMetric } from './metric.js';
 
 /**
  * Spectral initialization of the low-dimensional embedding, following
@@ -28,15 +30,18 @@ import type { FuzzyGraph } from './fuzzy-set.js';
  * @param rng         - Uniform [0, 1) generator.
  * @param data        - The input rows; used only for the component meta-layout.
  *   Without it the meta-layout is random, as in umap-learn when `data` is None.
+ * @param metric      - Input metric, for the distances between component
+ *   centroids in the meta-layout (default `'euclidean'`).
  */
 export function spectralInit(
   graph: FuzzyGraph,
   n: number,
   nComponents: number,
   rng: () => number,
-  data?: ArrayLike<ArrayLike<number>> | null
+  data?: ArrayLike<ArrayLike<number>> | null,
+  metric: UMAPMetric = 'euclidean'
 ): Float32Array {
-  const coords = spectralLayout(graph, n, nComponents, rng, data ?? null);
+  const coords = spectralLayout(graph, n, nComponents, rng, data ?? null, metric);
   return scaleToBox(coords, n, nComponents, rng);
 }
 
@@ -76,10 +81,11 @@ export function spectralLayout(
   n: number,
   dim: number,
   rng: () => number,
-  data: ArrayLike<ArrayLike<number>> | null
+  data: ArrayLike<ArrayLike<number>> | null,
+  metric: UMAPMetric = 'euclidean'
 ): Float64Array {
   const { count, labels } = connectedComponents(graph, n);
-  if (count > 1) return multiComponentLayout(graph, n, count, labels, dim, rng, data);
+  if (count > 1) return multiComponentLayout(graph, n, count, labels, dim, rng, data, metric);
   return connectedSpectralLayout(graph.rows, graph.cols, graph.vals, n, dim, rng);
 }
 
@@ -140,11 +146,12 @@ function multiComponentLayout(
   labels: Int32Array,
   dim: number,
   rng: () => number,
-  data: ArrayLike<ArrayLike<number>> | null
+  data: ArrayLike<ArrayLike<number>> | null,
+  metric: UMAPMetric
 ): Float64Array {
   let meta: Float64Array;
   if (count > 2 * dim) {
-    meta = componentLayout(data, count, labels, dim, rng);
+    meta = componentLayout(data, count, labels, dim, rng, metric);
   } else {
     // ± unit vectors: k = ceil(count / 2) axes, then their negatives.
     const k = Math.ceil(count / 2);
@@ -211,16 +218,21 @@ function multiComponentLayout(
 }
 
 /**
- * umap-learn's `component_layout` for the Euclidean metric: a spectral
- * embedding (sklearn `SpectralEmbedding`, affinity `exp(-d²)`) of the
- * component centroids, divided by its largest entry.
+ * umap-learn's `component_layout`: a spectral embedding (sklearn
+ * `SpectralEmbedding`, affinity `exp(-d²)`) of the component centroids (the
+ * mean of each component's rows, whatever the metric), with `d` the input
+ * metric between centroids, divided by its largest entry. `count × dim`,
+ * row-major.
+ *
+ * @internal
  */
-function componentLayout(
+export function componentLayout(
   data: ArrayLike<ArrayLike<number>> | null,
   count: number,
   labels: Int32Array,
   dim: number,
-  rng: () => number
+  rng: () => number,
+  metric: UMAPMetric
 ): Float64Array {
   const out = new Float64Array(count * dim);
   if (!data) {
@@ -246,9 +258,18 @@ function componentLayout(
   for (let a = 0; a < count; a++) {
     for (let b = a + 1; b < count; b++) {
       let d2 = 0;
-      for (let f = 0; f < nFeatures; f++) {
-        const diff = centroids[a * nFeatures + f] - centroids[b * nFeatures + f];
-        d2 += diff * diff;
+      if (metric === 'euclidean') {
+        for (let f = 0; f < nFeatures; f++) {
+          const diff = centroids[a * nFeatures + f] - centroids[b * nFeatures + f];
+          d2 += diff * diff;
+        }
+      } else {
+        const d = metricDistance(
+          centroids.subarray(a * nFeatures, (a + 1) * nFeatures),
+          centroids.subarray(b * nFeatures, (b + 1) * nFeatures),
+          metric
+        );
+        d2 = d * d;
       }
       W[a * count + b] = W[b * count + a] = Math.exp(-d2);
     }

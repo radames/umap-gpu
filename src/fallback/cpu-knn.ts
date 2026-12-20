@@ -7,15 +7,18 @@
  * itself at column 0, distance 0, then its `k - 1` nearest other rows; with
  * queries, the `k` nearest training rows. Entries are sorted by (distance,
  * index): of equal distances the lower index comes first, and wins the last
- * slot. Distances are squared, accumulated in float64.
+ * slot. Distances are what the kernel sums (squared Euclidean or Manhattan,
+ * see `KnnKernel`), accumulated in float64.
  *
  * @internal
  */
+import type { KnnKernel } from '../metric.js';
 
-/** Squared-distance k-NN lists, row-major `nQueries × k`. @internal */
+/** k-NN lists, row-major `nQueries × k`. @internal */
 export interface CpuKnnResult {
   indices: Int32Array;
-  sqDistances: Float64Array;
+  /** Squared Euclidean distances, or Manhattan distances (see `cpuKnn`'s `kernel`). */
+  dists: Float64Array;
 }
 
 /**
@@ -30,7 +33,8 @@ const CHUNK_MS = 50;
 /**
  * Exact k-NN of `queries` (`m × dim`, row-major) among `train` (`n × dim`).
  * With `queries` null, the queries are the training rows and each one lists
- * itself first. Requires `1 <= k <= n`.
+ * itself first. Requires `1 <= k <= n`. `kernel` is the distance summed
+ * over the coordinates: squared differences (default) or absolute ones.
  *
  * @internal
  */
@@ -40,7 +44,8 @@ export async function cpuKnn(
   dim: number,
   k: number,
   queries: Float32Array | null = null,
-  checkpoint?: Checkpoint
+  checkpoint?: Checkpoint,
+  kernel: KnnKernel = 'sqeuclidean'
 ): Promise<CpuKnnResult> {
   const selfFirst = queries === null;
   const m = selfFirst ? n : queries.length / dim;
@@ -55,7 +60,7 @@ export async function cpuKnn(
   // Slots per row filled by the search.
   const kk = k - first;
   if (selfFirst) for (let i = 0; i < m; i++) indices[i * k] = i;
-  if (kk <= 0) return { indices, sqDistances: sq };
+  if (kk <= 0) return { indices, dists: sq };
 
   // Entries filled so far per row, and the row's largest kept distance once
   // full (Infinity until then).
@@ -80,7 +85,7 @@ export async function cpuKnn(
     if (c + 1 >= kk) worst[row] = sq[base + kk - 1];
   };
 
-  const dist = (a: number, b: number): number => {
+  const sqEuclidean = (a: number, b: number): number => {
     let s0 = 0;
     let s1 = 0;
     let s2 = 0;
@@ -97,6 +102,22 @@ export async function cpuKnn(
     }
     return s0 + s1 + (s2 + s3);
   };
+
+  const manhattan = (a: number, b: number): number => {
+    let s0 = 0;
+    let s1 = 0;
+    let s2 = 0;
+    let s3 = 0;
+    for (let c = 0; c < stride; c += 4) {
+      s0 += Math.abs(Q[a + c] - X[b + c]);
+      s1 += Math.abs(Q[a + c + 1] - X[b + c + 1]);
+      s2 += Math.abs(Q[a + c + 2] - X[b + c + 2]);
+      s3 += Math.abs(Q[a + c + 3] - X[b + c + 3]);
+    }
+    return s0 + s1 + (s2 + s3);
+  };
+
+  const dist = kernel === 'manhattan' ? manhattan : sqEuclidean;
 
   // Rows [from, ...) until `until` (a performance.now() deadline); returns the
   // next row. Synchronous, so the engine optimizes it as a plain loop.
@@ -134,7 +155,7 @@ export async function cpuKnn(
       if (i < m) await checkpoint();
     }
   }
-  return { indices, sqDistances: sq };
+  return { indices, dists: sq };
 }
 
 function padRows(data: Float32Array, n: number, dim: number, stride: number): Float32Array {

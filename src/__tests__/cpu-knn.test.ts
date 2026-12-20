@@ -39,7 +39,7 @@ async function search(data: Float32Array, dim: number, k: number, queries?: Floa
   const distances: number[][] = [];
   for (let i = 0; i < m; i++) {
     indices.push(Array.from(r.indices.subarray(i * k, (i + 1) * k)));
-    distances.push(Array.from(r.sqDistances.subarray(i * k, (i + 1) * k), Math.sqrt));
+    distances.push(Array.from(r.dists.subarray(i * k, (i + 1) * k), Math.sqrt));
   }
   return { indices, distances };
 }
@@ -106,7 +106,7 @@ describe('cpuKnn', () => {
     const wide = await cpuKnn(data, 120, dim, 30);
     const lists = {
       indices: wide.indices,
-      distances: Float32Array.from(wide.sqDistances, Math.sqrt),
+      distances: Float32Array.from(wide.dists, Math.sqrt),
       nRows: 120,
       k: 30,
       backend: 'cpu' as const,

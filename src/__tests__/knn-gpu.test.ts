@@ -15,7 +15,8 @@ vi.mock('../gpu/knn', async (importOriginal) => {
 import { gpuKnn, packRows } from '../gpu/knn';
 import { cpuKnn } from '../fallback/cpu-knn';
 import { computeKnn, AUTO_GPU_KNN_MIN_WORK, knnWork, resolveKnnBackend } from '../knn';
-import { getGPUDevice } from '../gpu/device';
+import { getGPUDevice, getKnnPipeline } from '../gpu/device';
+import { METRICS, metricDistance, type UMAPMetric } from '../metric';
 import { makeRng } from '../rng';
 
 const webGPUAvailable: boolean = (globalThis as Record<string, unknown>).__webGPUAvailable === true;
@@ -93,7 +94,7 @@ describe.skipIf(!webGPUAvailable)('exact k-NN on WebGPU', () => {
       const data = integerMatrix(n, dim, n + dim);
       const { gpu, cpu } = await both(data, dim, k);
       expect(Array.from(gpu.indices)).toEqual(Array.from(cpu.indices));
-      expect(Array.from(gpu.sqDistances)).toEqual(Array.from(cpu.sqDistances));
+      expect(Array.from(gpu.dists)).toEqual(Array.from(cpu.dists));
     }
   });
 
@@ -105,13 +106,11 @@ describe.skipIf(!webGPUAvailable)('exact k-NN on WebGPU', () => {
     const { gpu, cpu } = await both(data, dim, k);
     let differing = 0;
     for (let i = 0; i < n; i++) {
-      const worst = cpu.sqDistances[i * k + k - 1];
+      const worst = cpu.dists[i * k + k - 1];
       for (let c = 0; c < k; c++) {
         const at = i * k + c;
         // Same sorted distances, to float32 accumulation error.
-        expect(Math.abs(gpu.sqDistances[at] - cpu.sqDistances[at])).toBeLessThan(
-          1e-5 * cpu.sqDistances[at] + 1e-6
-        );
+        expect(Math.abs(gpu.dists[at] - cpu.dists[at])).toBeLessThan(1e-5 * cpu.dists[at] + 1e-6);
         if (gpu.indices[at] !== cpu.indices[at]) differing++;
       }
       // A neighbor only the GPU kept is as close as the CPU's last one.
@@ -131,7 +130,7 @@ describe.skipIf(!webGPUAvailable)('exact k-NN on WebGPU', () => {
     const a = await gpuKnn(device, packRows(data, 500, 24), 20);
     const b = await gpuKnn(device, packRows(data, 500, 24), 20);
     expect(Array.from(b.indices)).toEqual(Array.from(a.indices));
-    expect(Array.from(b.sqDistances)).toEqual(Array.from(a.sqDistances));
+    expect(Array.from(b.dists)).toEqual(Array.from(a.dists));
   });
 
   it('gives the same lists for any tiling of training rows and dispatch size', async () => {
@@ -151,7 +150,7 @@ describe.skipIf(!webGPUAvailable)('exact k-NN on WebGPU', () => {
     ]) {
       const got = await gpuKnn(device, packRows(data, n, dim), k, null, opts);
       expect(Array.from(got.indices)).toEqual(Array.from(ref.indices));
-      expect(Array.from(got.sqDistances)).toEqual(Array.from(ref.sqDistances));
+      expect(Array.from(got.dists)).toEqual(Array.from(ref.dists));
     }
   });
 
@@ -162,7 +161,7 @@ describe.skipIf(!webGPUAvailable)('exact k-NN on WebGPU', () => {
     for (const k of [1, 9, 150]) {
       const { gpu, cpu } = await both(train, dim, k, queries, { tileRows: 40 });
       expect(Array.from(gpu.indices)).toEqual(Array.from(cpu.indices));
-      expect(Array.from(gpu.sqDistances)).toEqual(Array.from(cpu.sqDistances));
+      expect(Array.from(gpu.dists)).toEqual(Array.from(cpu.dists));
     }
     for (const k of [1, 150]) {
       const { gpu, cpu } = await both(train, dim, k);
@@ -254,5 +253,213 @@ describe.skipIf(!webGPUAvailable)('exact k-NN on WebGPU', () => {
         expect(g.distances[i]).toBeCloseTo(c.distances[i], 5);
       }
     });
+  });
+
+  describe('metrics', () => {
+    async function onBoth(
+      train: Float32Array,
+      dim: number,
+      k: number,
+      metric: UMAPMetric,
+      queries?: Float32Array
+    ) {
+      const search = { train, n: train.length / dim, dim, k, queries, metric };
+      const gpu = await computeKnn({ ...search, backend: 'gpu' });
+      const cpu = await computeKnn({ ...search, backend: 'cpu' });
+      expect(gpu.backend).toBe('gpu');
+      return { gpu, cpu };
+    }
+
+    /**
+     * Same distances to float32 accumulation error, and the same neighbors
+     * except for swaps of near-equal distances.
+     */
+    function expectNearlyEqual(
+      gpu: Awaited<ReturnType<typeof computeKnn>>,
+      cpu: Awaited<ReturnType<typeof computeKnn>>,
+      train: Float32Array,
+      dim: number,
+      metric: UMAPMetric,
+      queries?: Float32Array,
+      maxSwapRate = 0.001
+    ) {
+      const { k, nRows } = cpu;
+      const tol = (d: number) => 2e-5 * d + 1e-6;
+      let differing = 0;
+      for (let i = 0; i < nRows; i++) {
+        const q = (queries ?? train).subarray(i * dim, (i + 1) * dim);
+        for (let c = 0; c < k; c++) {
+          const at = i * k + c;
+          expect(Math.abs(gpu.distances[at] - cpu.distances[at])).toBeLessThan(
+            tol(cpu.distances[at])
+          );
+          const j = gpu.indices[at];
+          if (j === cpu.indices[at]) continue;
+          differing++;
+          const d = metricDistance(q, train.subarray(j * dim, (j + 1) * dim), metric);
+          expect(Math.abs(d - cpu.distances[at])).toBeLessThan(2 * tol(cpu.distances[at]));
+        }
+      }
+      expect(differing).toBeLessThan(nRows * k * maxSwapRate + 1);
+    }
+
+    it.each(METRICS)('%s: agrees with the CPU up to near-tie swaps', async (metric) => {
+      for (const [n, dim, k] of [
+        [700, 37, 15],
+        [97, 1, 10],
+        [64, 16, 64],
+      ]) {
+        const data = randomMatrix(n, dim, n + dim);
+        const { gpu, cpu } = await onBoth(data, dim, k, metric);
+        expectNearlyEqual(gpu, cpu, data, dim, metric);
+        for (let i = 0; i < n; i++) {
+          expect(gpu.indices[i * k]).toBe(i);
+          expect(gpu.distances[i * k]).toBe(0);
+        }
+      }
+    });
+
+    it.each(METRICS)('%s: queries, k = 1 and k = n', async (metric) => {
+      const dim = 7;
+      const train = randomMatrix(150, dim, 4);
+      const queries = randomMatrix(70, dim, 5);
+      for (const k of [1, 9, 150]) {
+        const { gpu, cpu } = await onBoth(train, dim, k, metric, queries);
+        expectNearlyEqual(gpu, cpu, train, dim, metric, queries);
+      }
+    });
+
+    it.each(METRICS)('%s: is deterministic', async (metric) => {
+      const data = randomMatrix(500, 24, 2);
+      const search = { train: data, n: 500, dim: 24, k: 20, backend: 'gpu' as const, metric };
+      const a = await computeKnn(search);
+      const b = await computeKnn(search);
+      expect(Array.from(b.indices)).toEqual(Array.from(a.indices));
+      expect(Array.from(b.distances)).toEqual(Array.from(a.distances));
+    });
+
+    it('manhattan on integer data: exactly the CPU lists, for any tiling', async () => {
+      const n = 211;
+      const dim = 9;
+      const k = 12;
+      const data = integerMatrix(n, dim, 3);
+      const cpu = await cpuKnn(data, n, dim, k, null, undefined, 'manhattan');
+      for (const opts of [
+        {},
+        { tileRows: 1 },
+        { tileRows: 13, workPerDispatch: 1 },
+        { tileRows: 210 },
+      ]) {
+        const got = await gpuKnn(device, packRows(data, n, dim), k, null, {
+          ...opts,
+          kernel: 'manhattan',
+        });
+        expect(Array.from(got.indices)).toEqual(Array.from(cpu.indices));
+        expect(Array.from(got.dists)).toEqual(Array.from(cpu.dists));
+      }
+      // The Euclidean kernel on the same device still gives squared distances.
+      const sq = await gpuKnn(device, packRows(data, n, dim), k);
+      const sqCpu = await cpuKnn(data, n, dim, k);
+      expect(Array.from(sq.dists)).toEqual(Array.from(sqCpu.dists));
+    });
+
+    it('manhattan on integer data: queries, k = 1 and k = n, ties included', async () => {
+      const dim = 7;
+      const train = integerMatrix(150, dim, 4);
+      const queries = integerMatrix(70, dim, 5);
+      for (const k of [1, 9, 150]) {
+        const gpu = await gpuKnn(device, packRows(train, 150, dim), k, packRows(queries, 70, dim), {
+          tileRows: 40,
+          kernel: 'manhattan',
+        });
+        const cpu = await cpuKnn(train, 150, dim, k, queries, undefined, 'manhattan');
+        expect(Array.from(gpu.indices)).toEqual(Array.from(cpu.indices));
+        expect(Array.from(gpu.dists)).toEqual(Array.from(cpu.dists));
+      }
+    });
+
+    it.each(['cosine', 'correlation'] as const)(
+      '%s: zero and constant rows, in training rows and queries',
+      async (metric) => {
+        const dim = 5;
+        const train = randomMatrix(60, dim, 8);
+        train.fill(0, 3 * dim, 4 * dim); // zero row
+        train.fill(0.75, 10 * dim, 11 * dim); // constant row
+        train.fill(0, 20 * dim, 21 * dim); // zero row
+        const { gpu, cpu } = await onBoth(train, dim, 60, metric);
+        // Every other row is at 1 ± ~1e-7 from a degenerate row: their order
+        // is float32 rounding on either backend, so any number of swaps.
+        expectNearlyEqual(gpu, cpu, train, dim, metric, undefined, Infinity);
+        // The degenerate rows list each other at 0: the zero rows, and under
+        // correlation the constant row too.
+        const twins = metric === 'cosine' ? [3, 20] : [3, 10, 20];
+        expect(Array.from(gpu.indices.subarray(3 * 60, 3 * 60 + twins.length))).toEqual(twins);
+        expect(Array.from(gpu.distances.subarray(3 * 60, 3 * 60 + twins.length))).toEqual(
+          twins.map(() => 0)
+        );
+
+        // Zero queries against training rows without any.
+        const clean = randomMatrix(60, dim, 9);
+        const queries = randomMatrix(4, dim, 10);
+        queries.fill(0, 0, dim);
+        const q = await onBoth(clean, dim, 60, metric, queries);
+        for (let c = 0; c < 60; c++) expect(Math.abs(q.gpu.distances[c] - 1)).toBeLessThan(1e-6);
+        expectNearlyEqual(q.gpu, q.cpu, clean, dim, metric, queries, Infinity);
+      }
+    );
+
+    it('compiles one pipeline per distance loop, cached per device', async () => {
+      const sq = getKnnPipeline(device);
+      const l1 = getKnnPipeline(device, 'manhattan');
+      expect(getKnnPipeline(device, 'sqeuclidean')).toBe(sq);
+      expect(getKnnPipeline(device, 'manhattan')).toBe(l1);
+      expect(await l1).not.toBe(await sq);
+    });
+
+    it('the overflow guard follows the metric', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      // Squared differences of 2e19 overflow float32; their sum does not.
+      const large = randomMatrix(20, 4, 1).map((v) => v * 1e19);
+      const search = { train: large, n: 20, dim: 4, k: 3, backend: 'gpu' as const };
+      await expect(computeKnn(search)).rejects.toThrow(/overflow float32 squared distances/);
+      expect((await computeKnn({ ...search, metric: 'manhattan' })).backend).toBe('gpu');
+      // Unit rows cannot overflow.
+      expect((await computeKnn({ ...search, metric: 'cosine' })).backend).toBe('gpu');
+      expect((await computeKnn({ ...search, metric: 'correlation' })).backend).toBe('gpu');
+
+      const huge = Float32Array.from({ length: 80 }, (_, i) => (i % 2 ? 1e38 : -1e38));
+      await expect(computeKnn({ ...search, train: huge, metric: 'manhattan' })).rejects.toThrow(
+        /overflow float32 Manhattan distances/
+      );
+      const auto = await computeKnn({
+        ...search,
+        train: huge,
+        metric: 'manhattan',
+        backend: 'auto',
+      });
+      expect(auto.distances.every((d) => !Number.isNaN(d))).toBe(true);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it.each(METRICS)(
+      "%s: 'auto' falls back to the CPU when the GPU search fails",
+      async (metric) => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const data = randomMatrix(2000, 32, 6);
+        const search = { train: data, n: 2000, dim: 32, k: 10, metric };
+        gpuKnnSpy.mockRejectedValueOnce(new Error('device lost'));
+        const r = await computeKnn({ ...search, backend: 'auto' });
+        expect(r.backend).toBe('cpu');
+        expect(warn).toHaveBeenCalledTimes(1);
+        const cpu = await computeKnn({ ...search, backend: 'cpu' });
+        expect(Array.from(r.indices)).toEqual(Array.from(cpu.indices));
+        expect(Array.from(r.distances)).toEqual(Array.from(cpu.distances));
+        const g = await computeKnn({ ...search, backend: 'auto' });
+        expect(g.backend).toBe('gpu');
+        expect(gpuKnnSpy.mock.calls.at(-1)![4]).toMatchObject({
+          kernel: metric === 'manhattan' ? 'manhattan' : 'sqeuclidean',
+        });
+      }
+    );
   });
 });

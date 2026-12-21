@@ -1,4 +1,4 @@
-import { runGpuBatches } from './batches.js';
+import { runGpuBatches, dispatchKnn, rowsPerDispatch, type CreateBuffer } from './batches.js';
 import { getKnnPipeline } from './device.js';
 import type { DescentPlan } from '../nn-descent.js';
 import type { KnnKernel } from '../metric.js';
@@ -32,24 +32,13 @@ export async function gpuDescent(
   }
   const pipeline = await getKnnPipeline(device, kernel, rowsPerBuffer < n ? 'split' : 'descent');
   signal?.throwIfAborted();
-  const owned: GPUBuffer[] = [];
-  const { STORAGE, COPY_SRC, COPY_DST, UNIFORM, MAP_READ } = GPUBufferUsage;
-  const create = (size: number, usage: GPUBufferUsageFlags, mappedAtCreation = false) => {
-    const buf = device.createBuffer({ size, usage, mappedAtCreation });
-    owned.push(buf);
-    return buf;
-  };
-
   const indices = new Uint32Array(n * k);
   const dists = new Float32Array(n * k);
-  try {
-    await runGpuBatches(device, batches(), signal);
-    return { indices, dists };
-  } finally {
-    for (const buf of owned) buf.destroy();
-  }
+  await runGpuBatches(device, batches, signal);
+  return { indices, dists };
 
-  function* batches(): Generator<Promise<unknown>, void> {
+  function* batches(create: CreateBuffer): Generator<Promise<unknown>, void> {
+    const { STORAGE, COPY_SRC, COPY_DST, UNIFORM, MAP_READ } = GPUBufferUsage;
     const pages: GPUBuffer[] = [];
     for (let start = 0; start < n; start += rowsPerBuffer) {
       const count = Math.min(rowsPerBuffer, n - start);
@@ -81,11 +70,13 @@ export async function gpuDescent(
     );
     // Bound the cost of a single dispatch even for wide embeddings.
     const maxGroups = device.limits.maxComputeWorkgroupsPerDimension;
+    const paramsData = new Uint32Array([n, stride, width, leaf, trees, 0, 0, rowsPerBuffer]);
     let queued = 0;
     for (let round = 0; round <= rounds; round++) {
+      paramsData[5] = round;
       const candidates = round === 0 ? leaf * trees : width * width;
-      const batch =
-        64 * Math.max(1, Math.min(maxGroups, Math.floor(1e8 / (64 * candidates * stride * 4))));
+      const perRow = candidates * stride * 4;
+      const batch = rowsPerDispatch(maxGroups, 1e8 / perRow);
       for (let offset = 0; offset < n; offset += batch) {
         // Chrome can lose the device if several seconds of dependent
         // dispatches are queued together, even when each is short.
@@ -93,19 +84,11 @@ export async function gpuDescent(
           yield device.queue.onSubmittedWorkDone();
           queued = 0;
         }
-        queued += Math.min(n - offset, batch) * candidates * stride * 4;
-        device.queue.writeBuffer(
-          params,
-          0,
-          new Uint32Array([n, stride, width, leaf, trees, round, offset, rowsPerBuffer])
-        );
-        const encoder = device.createCommandEncoder();
-        const pass = encoder.beginComputePass();
-        pass.setPipeline(pipeline);
-        pass.setBindGroup(0, groups[round % 2]);
-        pass.dispatchWorkgroups(Math.ceil(Math.min(n - offset, batch) / 64));
-        pass.end();
-        device.queue.submit([encoder.finish()]);
+        const rows = Math.min(n - offset, batch);
+        queued += rows * perRow;
+        paramsData[6] = offset;
+        device.queue.writeBuffer(params, 0, paramsData);
+        dispatchKnn(device, pipeline, groups[round % 2], rows);
       }
     }
     // Bound staging memory even when width is larger than the requested k.

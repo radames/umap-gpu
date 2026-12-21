@@ -430,19 +430,6 @@ function toFitOptions(arg: ProgressCallback | FitOptions | undefined): FitOption
   return typeof arg === 'function' ? { onProgress: arg } : (arg ?? {});
 }
 
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (!signal?.aborted) return;
-  throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
-}
-
-function now(): number {
-  return typeof performance !== 'undefined' ? performance.now() : Date.now();
-}
-
-function yieldToEventLoop(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
-}
-
 /**
  * Per-axis rescale into [0, 10], as umap-learn's `simplicial_set_embedding`
  * does to every initialisation (an axis with zero span is left at 0).
@@ -612,19 +599,19 @@ export class UMAP {
   async fit(vectors: UMAPInput, onProgress?: ProgressCallback | FitOptions): Promise<this> {
     const { onProgress: callback, signal } = toFitOptions(onProgress);
     await this._exclusive(async () => {
-      throwIfAborted(signal);
+      signal?.throwIfAborted();
       const p = this._params;
       const knn = await this._newKnnStage(vectors, 'UMAP.fit()', p, signal);
       let layout: LayoutStage | null = null;
       try {
-        throwIfAborted(signal);
+        signal?.throwIfAborted();
         const graph = this._buildGraph(knn, p);
         layout = await this._startLayout(graph, p, null);
         if (p.debug) console.time('sgd');
         await this._runToEnd(layout.run, callback, signal);
         if (p.debug) console.timeEnd('sgd');
         const result = await layout.run.read();
-        throwIfAborted(signal);
+        signal?.throwIfAborted();
         layout.run.end();
         this._commit(knn, graph, layout, result, p);
       } catch (err) {
@@ -1115,17 +1102,17 @@ export class UMAP {
     onProgress: ProgressCallback | undefined,
     signal: AbortSignal | undefined
   ): Promise<void> {
-    let lastYield = now();
+    let lastYield = performance.now();
     while (run.live) {
-      throwIfAborted(signal);
+      signal?.throwIfAborted();
       await run.runEpochs(run.backend === 'gpu' ? GPU_FIT_CHUNK : 1);
       if (onProgress && onProgress(run.epoch - 1, run.nEpochs) === false) return;
-      if (run.backend === 'cpu' && now() - lastYield > CPU_YIELD_MS) {
-        await yieldToEventLoop();
-        lastYield = now();
+      if (run.backend === 'cpu' && performance.now() - lastYield > CPU_YIELD_MS) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        lastYield = performance.now();
       }
     }
-    throwIfAborted(signal);
+    signal?.throwIfAborted();
   }
 }
 

@@ -5,16 +5,9 @@
  * float64 brute-force reference with umap-learn's definitions.
  */
 import { describe, it, expect } from 'vitest';
-import { computeKnn, listRows } from '../knn';
+import { computeKnn } from '../knn';
 import { angularRows, metricDistance, METRICS, type UMAPMetric } from '../metric';
-import { makeRng } from '../rng';
-
-function randomMatrix(n: number, dim: number, seed: number): Float32Array {
-  const rng = makeRng(seed);
-  const out = new Float32Array(n * dim);
-  for (let i = 0; i < out.length; i++) out[i] = rng() * 2 - 1;
-  return out;
-}
+import { listRows, randomMatrix } from './test-helpers';
 
 function rowAt(data: Float32Array, dim: number, i: number): Float32Array {
   return data.subarray(i * dim, (i + 1) * dim);

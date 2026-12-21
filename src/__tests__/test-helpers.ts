@@ -1,6 +1,30 @@
+import { makeRng } from '../rng';
+import type { KnnLists } from '../knn';
+
+export function randomMatrix(n: number, dim: number, seed: number): Float32Array {
+  const rng = makeRng(seed);
+  const out = new Float32Array(n * dim);
+  for (let i = 0; i < out.length; i++) out[i] = rng() * 2 - 1;
+  return out;
+}
+
 /**
- * Shared helpers for the test suite.
+ * The first `k` columns of each row of `lists`, as views. With exact search
+ * these are the lists a search for `k` neighbors returns.
  */
+export function listRows(
+  lists: KnnLists,
+  k: number
+): { indices: Int32Array[]; distances: Float32Array[] } {
+  const { nRows, k: width } = lists;
+  const indices: Int32Array[] = new Array(nRows);
+  const distances: Float32Array[] = new Array(nRows);
+  for (let i = 0; i < nRows; i++) {
+    indices[i] = lists.indices.subarray(i * width, i * width + k);
+    distances[i] = lists.distances.subarray(i * width, i * width + k);
+  }
+  return { indices, distances };
+}
 
 /**
  * Exact (brute-force) Euclidean k-NN in umap-learn's convention: each row

@@ -8,7 +8,7 @@
  *
  * @internal
  */
-import { runGpuBatches } from './batches.js';
+import { runGpuBatches, dispatchKnn, rowsPerDispatch, type CreateBuffer } from './batches.js';
 import { getKnnPipeline } from './device.js';
 import type { KnnKernel } from '../metric.js';
 
@@ -57,7 +57,6 @@ const MiB = 1 << 20;
 // from writeBuffer. A smaller search needs no queue wait before readback.
 const MAX_QUEUED_WORK = 32e9;
 const MAX_QUEUED_UPLOAD = 128 * MiB;
-const WORKGROUP_SIZE = 64;
 
 /**
  * Exact k-NN of `queries` (default: the training rows themselves, each with
@@ -107,25 +106,14 @@ export async function gpuKnn(
   const pipeline = await getKnnPipeline(device, opts.kernel ?? 'sqeuclidean');
   const indices = new Uint32Array(q.n * k);
   const dists = new Float32Array(q.n * k);
-  const owned: GPUBuffer[] = [];
+  await runGpuBatches(device, batches, opts.signal);
+  return { indices, dists };
 
-  try {
-    await runGpuBatches(device, batches(), opts.signal);
-    return { indices, dists };
-  } finally {
-    for (const b of owned) b.destroy();
-  }
-
-  function* batches(): Generator<Promise<unknown>, void> {
-    const create = (size: number, usage: GPUBufferUsageFlags) => {
-      const buf = device.createBuffer({ size: Math.max(16, size), usage });
-      owned.push(buf);
-      return buf;
-    };
+  function* batches(create: CreateBuffer): Generator<Promise<unknown>, void> {
     const input = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
     const output = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
     const readback = GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST;
-    const outBytes = queryRows * k * 4;
+    const outBytes = Math.max(16, queryRows * k * 4);
     const trainBuf = create(trainRows * rowBytes, input);
     const queryBuf = shared ? trainBuf : create(queryRows * rowBytes, input);
     const idxBuf = create(outBytes, output);
@@ -135,18 +123,15 @@ export async function gpuKnn(
     const uniform = create(48, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     const bindGroup = device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: uniform } },
-        { binding: 1, resource: { buffer: trainBuf } },
-        { binding: 2, resource: { buffer: queryBuf } },
-        { binding: 3, resource: { buffer: idxBuf } },
-        { binding: 4, resource: { buffer: distBuf } },
-      ],
+      entries: [uniform, trainBuf, queryBuf, idxBuf, distBuf].map((buffer, binding) => ({
+        binding,
+        resource: { buffer },
+      })),
     });
 
     const tileRows = Math.max(1, opts.tileRows ?? Math.ceil(MiB / rowBytes));
     const budget = opts.workPerDispatch ?? 2e9;
-    const maxRows = device.limits.maxComputeWorkgroupsPerDimension * WORKGROUP_SIZE;
+    const maxGroups = device.limits.maxComputeWorkgroupsPerDimension;
     const params = new Uint32Array(9);
     // A single scratch block handles unaligned data. Both input sets have
     // the same dimension, so the trailing zeros never need to be rewritten.
@@ -197,12 +182,9 @@ export async function gpuKnn(
         for (let start = 0; start < trainCount; start += tileRows) {
           const end = Math.min(trainCount, start + tileRows);
           const perRow = (end - start) * train.dim4;
-          const rowsPerDispatch = Math.min(
-            maxRows,
-            Math.max(WORKGROUP_SIZE, Math.floor(budget / perRow / WORKGROUP_SIZE) * WORKGROUP_SIZE)
-          );
-          for (let offset = 0; offset < queryCount; offset += rowsPerDispatch) {
-            const rows = Math.min(rowsPerDispatch, queryCount - offset);
+          const batch = rowsPerDispatch(maxGroups, budget / perRow);
+          for (let offset = 0; offset < queryCount; offset += batch) {
+            const rows = Math.min(batch, queryCount - offset);
             if (work >= MAX_QUEUED_WORK) {
               yield device.queue.onSubmittedWorkDone();
               work = uploaded = 0;
@@ -219,13 +201,7 @@ export async function gpuKnn(
               queryOffset,
             ]);
             device.queue.writeBuffer(uniform, 0, params);
-            const encoder = device.createCommandEncoder();
-            const pass = encoder.beginComputePass();
-            pass.setPipeline(pipeline);
-            pass.setBindGroup(0, bindGroup);
-            pass.dispatchWorkgroups(Math.ceil(rows / WORKGROUP_SIZE));
-            pass.end();
-            device.queue.submit([encoder.finish()]);
+            dispatchKnn(device, pipeline, bindGroup, rows);
             work += rows * perRow;
           }
         }

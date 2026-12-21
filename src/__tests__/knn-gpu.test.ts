@@ -13,22 +13,16 @@ vi.mock('../gpu/knn', async (importOriginal) => {
 });
 
 import { gpuKnn, packRows } from '../gpu/knn';
-import { runGpuBatches } from '../gpu/batches';
+import { runGpuBatches, type CreateBuffer } from '../gpu/batches';
 import { cpuKnn } from '../fallback/cpu-knn';
 import { computeKnn, AUTO_GPU_KNN_MIN_WORK, knnWork, resolveKnnBackend } from '../knn';
 import { getGPUDevice, getKnnPipeline } from '../gpu/device';
 import { METRICS, metricDistance, type UMAPMetric } from '../metric';
 import { makeRng } from '../rng';
+import { randomMatrix } from './test-helpers';
 
 const webGPUAvailable: boolean = (globalThis as Record<string, unknown>).__webGPUAvailable === true;
 const gpuKnnSpy = vi.mocked(gpuKnn);
-
-function randomMatrix(n: number, dim: number, seed: number): Float32Array {
-  const rng = makeRng(seed);
-  const out = new Float32Array(n * dim);
-  for (let i = 0; i < out.length; i++) out[i] = rng() * 2 - 1;
-  return out;
-}
 
 /**
  * Small integers: every squared distance is an exact integer in float32 and
@@ -46,16 +40,42 @@ describe('scoped GPU submissions', () => {
   it('closes scopes before yielding and after a synchronous failure', async () => {
     const pushErrorScope = vi.fn();
     const popErrorScope = vi.fn(async () => null);
-    const device = { pushErrorScope, popErrorScope } as unknown as GPUDevice;
-    function* batches() {
+    const destroy = vi.fn();
+    const device = {
+      pushErrorScope,
+      popErrorScope,
+      createBuffer: () => ({ destroy }),
+    } as unknown as GPUDevice;
+    function* batches(create: CreateBuffer) {
+      create(64, 1);
       yield Promise.resolve();
       throw new Error('submit failed');
     }
-    const run = runGpuBatches(device, batches());
+    const run = runGpuBatches(device, batches);
     expect(popErrorScope).toHaveBeenCalledTimes(2);
     await expect(run).rejects.toThrow('submit failed');
     expect(pushErrorScope).toHaveBeenCalledTimes(4);
     expect(popErrorScope).toHaveBeenCalledTimes(4);
+    expect(destroy).toHaveBeenCalledOnce();
+  });
+
+  it('releases all buffers on cancellation between batches', async () => {
+    const controller = new AbortController();
+    const destroy = vi.fn();
+    const device = {
+      pushErrorScope: vi.fn(),
+      popErrorScope: async () => null,
+      createBuffer: () => ({ destroy }),
+    } as unknown as GPUDevice;
+    function* batches(create: CreateBuffer) {
+      create(64, 1);
+      create(32, 1);
+      yield Promise.resolve().then(() => controller.abort());
+    }
+    await expect(runGpuBatches(device, batches, controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(destroy).toHaveBeenCalledTimes(2);
   });
 
   it('reports the underlying GPU error when readback also fails', async () => {
@@ -69,7 +89,7 @@ describe('scoped GPU submissions', () => {
     function* batches() {
       yield Promise.reject(new Error('cannot map'));
     }
-    await expect(runGpuBatches(device, batches())).rejects.toThrow('out of memory');
+    await expect(runGpuBatches(device, batches)).rejects.toThrow('out of memory');
   });
 });
 

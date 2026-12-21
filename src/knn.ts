@@ -10,11 +10,11 @@ import { cpuKnn } from './fallback/cpu-knn.js';
 import { cpuDescent, descentPlan } from './nn-descent.js';
 import { gpuDescent } from './gpu/nn-descent.js';
 import { gpuKnn, packRows } from './gpu/knn.js';
-import { getGPUDevice, isWebGPUAvailable } from './gpu/device.js';
+import { getGPUDevice, isWebGPUAvailable, gpuFailure } from './gpu/device.js';
 import { angularRows, isAngular, kernelOf, kernelToDistance, metricDistance } from './metric.js';
 import type { UMAPMetric } from './metric.js';
 import type { UMAPBackend } from './layout-run.js';
-import type { VectorRows } from './input.js';
+import { FLT_MAX, type VectorRows } from './input.js';
 
 /**
  * Neighbor lists, row-major `nRows × k`: row `i` is `[i * k, (i + 1) * k)`,
@@ -39,12 +39,6 @@ export interface KnnLists {
  * k-NN on the GPU: `n (n - 1) / 2 · dim` for a training set of `n` points
  * (each pair once), `m · n · dim` for `m` new points in `transform()`.
  *
- * Below it the CPU takes less than about 100 ms, which is roughly what a GPU
- * search costs at minimum in Firefox (its readback alone) and what pipeline
- * compilation costs on first use in Firefox and Safari. Above it the CPU time
- * grows with n² while the GPU stays far below it in Chrome and Safari. See
- * docs/guide/configuration.md for the measurements.
- *
  * @internal
  */
 export const AUTO_GPU_KNN_MIN_WORK = 5e7;
@@ -56,8 +50,7 @@ export function knnWork(nTrain: number, dim: number, nQueries: number | null): n
 
 /** Resolve `'auto'` for a search of `work` multiply-adds. @internal */
 export function resolveKnnBackend(backend: UMAPBackend, work: number): 'gpu' | 'cpu' {
-  if (backend === 'cpu') return 'cpu';
-  if (backend === 'gpu') return 'gpu';
+  if (backend !== 'auto') return backend;
   return isWebGPUAvailable() && work >= AUTO_GPU_KNN_MIN_WORK ? 'gpu' : 'cpu';
 }
 
@@ -68,29 +61,6 @@ export function flattenRows(rows: VectorRows, dim: number): Float32Array {
   return out;
 }
 
-/**
- * The first `k` columns of each row of `lists`, as views. With exact search
- * these are the lists a search for `k` neighbors returns.
- *
- * @internal
- */
-export function listRows(
-  lists: KnnLists,
-  k: number
-): { indices: Int32Array[]; distances: Float32Array[] } {
-  const { nRows, k: width } = lists;
-  const indices: Int32Array[] = new Array(nRows);
-  const distances: Float32Array[] = new Array(nRows);
-  for (let i = 0; i < nRows; i++) {
-    indices[i] = lists.indices.subarray(i * width, i * width + k);
-    distances[i] = lists.distances.subarray(i * width, i * width + k);
-  }
-  return { indices, distances };
-}
-
-/** Largest float32 value. */
-const FLT_MAX = 3.4028234663852886e38;
-
 function maxAbs(data: Float32Array): number {
   let m = 0;
   for (let i = 0; i < data.length; i++) {
@@ -98,19 +68,6 @@ function maxAbs(data: Float32Array): number {
     if (v > m) m = v;
   }
   return m;
-}
-
-function describe(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (!signal?.aborted) return;
-  throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
-}
-
-function yieldToEventLoop(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 /** Training neighbor search strategy. Queries always use exact search. */
@@ -221,11 +178,11 @@ export async function computeKnn(search: KnnSearch): Promise<KnnLists> {
   if (!Number.isInteger(k) || k < 1 || k > n) {
     throw new Error(`UMAP: k-NN size must be an integer in [1, ${n}], got ${k}`);
   }
-  throwIfAborted(signal);
+  signal?.throwIfAborted();
 
   const checkpoint = async () => {
-    await yieldToEventLoop();
-    throwIfAborted(signal);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    signal?.throwIfAborted();
   };
   const selected = resolveKnnBackend(backend, knnWork(n, dim, nQueries));
   const approximate = !queries && useDescent(search.algorithm ?? 'exact', n, k, selected);
@@ -257,7 +214,7 @@ export async function computeKnn(search: KnnSearch): Promise<KnnLists> {
               signal
             )
           : await gpuSearch(device, search, metric);
-      throwIfAborted(signal);
+      signal?.throwIfAborted();
       return {
         indices: new Int32Array(r.indices.buffer, r.indices.byteOffset, r.indices.length),
         distances: searchDistances(search, metric, r.indices, r.dists),
@@ -269,7 +226,7 @@ export async function computeKnn(search: KnnSearch): Promise<KnnLists> {
     } catch (err) {
       if (signal?.aborted) throw err;
       if (backend === 'gpu') {
-        throw new Error(`UMAP: backend 'gpu' was requested but WebGPU failed: ${describe(err)}`);
+        throw gpuFailure(err);
       }
       console.warn('WebGPU k-NN failed, falling back to CPU:', err);
       if (!plan && !queries && search.algorithm === 'auto') {
@@ -282,7 +239,7 @@ export async function computeKnn(search: KnnSearch): Promise<KnnLists> {
   const r = plan
     ? await cpuDescent(rows.train, rows.dim, k, kernelOf(metric), plan, checkpoint)
     : await cpuKnn(rows.train, n, rows.dim, k, rows.queries, checkpoint, kernelOf(metric));
-  throwIfAborted(signal);
+  signal?.throwIfAborted();
   return {
     indices: r.indices,
     distances: searchDistances(search, metric, r.indices, r.dists),

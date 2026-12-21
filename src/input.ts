@@ -10,8 +10,8 @@ export type UMAPInput = number[][] | Float32Array[] | { data: Float32Array; dim:
 /** One point per entry; typed-array rows are views, never copies. */
 export type VectorRows = number[][] | Float32Array[];
 
-/** Largest float32 value. */
-const FLT_MAX = 3.4028234663852886e38;
+/** Largest float32 value. @internal */
+export const FLT_MAX = 3.4028234663852886e38;
 
 export interface NormalizedInput {
   rows: VectorRows;

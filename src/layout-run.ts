@@ -1,7 +1,7 @@
 import { CpuSgdRun } from './fallback/cpu-sgd.js';
 import { GPUSgd } from './gpu/sgd.js';
 import type { GPUSgdRun, SGDParams } from './gpu/sgd.js';
-import { isWebGPUAvailable } from './gpu/device.js';
+import { isWebGPUAvailable, gpuFailure } from './gpu/device.js';
 import type { FuzzyGraph } from './fuzzy-set.js';
 
 /**
@@ -19,24 +19,13 @@ export type UMAPBackend = 'auto' | 'gpu' | 'cpu';
 /**
  * Smallest dataset for which `backend: 'auto'` uses the GPU.
  *
- * Below this the CPU optimizer costs at most a few milliseconds per animation
- * frame and avoids starting the GPU (device, buffers) and its per-frame
- * readback latency. Above it the CPU blocks the main thread for longer each
- * frame while the GPU stays around a millisecond. On the one machine measured
- * (`npm run bench:realtime`, Apple GPU, Node and headless Chrome) the GPU was
- * already level at 100 points and ahead from 250; the threshold is set higher
- * because GPUs with slower readback (discrete cards, other drivers) were not
- * measured. A heuristic: set `backend` explicitly when you know your target
- * hardware. See docs/guide/configuration.md for the numbers.
- *
  * @internal
  */
 export const AUTO_GPU_MIN_POINTS = 512;
 
 /** Resolve `'auto'` for a dataset of `n` points. @internal */
 export function resolveBackend(backend: UMAPBackend, n: number): 'gpu' | 'cpu' {
-  if (backend === 'cpu') return 'cpu';
-  if (backend === 'gpu') return 'gpu';
+  if (backend !== 'auto') return backend;
   return isWebGPUAvailable() && n >= AUTO_GPU_MIN_POINTS ? 'gpu' : 'cpu';
 }
 
@@ -107,7 +96,7 @@ export class LayoutRun {
         if (config.backend === 'auto') run.fallback = { ...config, initial };
       } catch (err) {
         if (config.backend === 'gpu') {
-          throw new Error(`UMAP: backend 'gpu' was requested but WebGPU failed: ${describe(err)}`);
+          throw gpuFailure(err);
         }
         console.warn('WebGPU SGD failed, falling back to CPU:', err);
       }
@@ -217,8 +206,4 @@ export class LayoutRun {
       throw new Error('UMAP: this layout run has already finished');
     }
   }
-}
-
-function describe(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }

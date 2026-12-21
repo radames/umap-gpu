@@ -10,6 +10,14 @@ import descentShaderCode from './shaders/nn-descent.wgsl?raw';
 import knnShaderCode from './shaders/knn.wgsl?raw';
 import type { KnnKernel } from '../metric.js';
 
+/** @internal */
+export function gpuFailure(error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error);
+  return new Error(`UMAP: backend 'gpu' was requested but WebGPU failed: ${message}`, {
+    cause: error,
+  });
+}
+
 let cachedDevice: GPUDevice | null = null;
 let pendingDevice: Promise<GPUDevice | null> | null = null;
 

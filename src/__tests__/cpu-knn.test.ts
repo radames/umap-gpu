@@ -4,16 +4,8 @@
  */
 import { describe, it, expect } from 'vitest';
 import { cpuKnn } from '../fallback/cpu-knn';
-import { AUTO_GPU_KNN_MIN_WORK, computeKnn, knnWork, listRows, resolveKnnBackend } from '../knn';
-import { makeRng } from '../rng';
-import { euclidean, exactKnn } from './test-helpers';
-
-function randomMatrix(n: number, dim: number, seed: number): Float32Array {
-  const rng = makeRng(seed);
-  const out = new Float32Array(n * dim);
-  for (let i = 0; i < out.length; i++) out[i] = rng() * 2 - 1;
-  return out;
-}
+import { AUTO_GPU_KNN_MIN_WORK, computeKnn, knnWork, resolveKnnBackend } from '../knn';
+import { euclidean, exactKnn, listRows, randomMatrix } from './test-helpers';
 
 function rows(data: Float32Array, dim: number): Float32Array[] {
   const out: Float32Array[] = [];

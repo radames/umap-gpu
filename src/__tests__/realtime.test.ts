@@ -19,19 +19,19 @@ vi.mock('../knn', async (importOriginal) => {
 
 vi.mock('../fuzzy-set', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../fuzzy-set')>();
-  return { ...mod, computeFuzzySimplicialSet: vi.fn(mod.computeFuzzySimplicialSet) };
+  return { ...mod, computeFuzzyGraphFromKnn: vi.fn(mod.computeFuzzyGraphFromKnn) };
 });
 
 import { UMAP } from '../umap';
 import { computeKnn } from '../knn';
-import { computeFuzzySimplicialSet } from '../fuzzy-set';
+import { computeFuzzySimplicialSet, computeFuzzyGraphFromKnn } from '../fuzzy-set';
 import type { FuzzyGraph } from '../fuzzy-set';
 import { exactKnn } from './test-helpers';
 
 const knnMock = vi.mocked(computeKnn);
 /** k of each training-set search (transform() searches pass `queries`). */
 const searches = () => knnMock.mock.calls.filter((c) => !c[0].queries).map((c) => c[0].k);
-const graphMock = vi.mocked(computeFuzzySimplicialSet);
+const graphMock = vi.mocked(computeFuzzyGraphFromKnn);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fx: {

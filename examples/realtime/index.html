@@ -148,9 +148,35 @@
           <option value="2000" selected>2,000</option>
           <option value="5000">5,000</option>
           <option value="10000">10,000</option>
+          <option value="25000">25,000</option>
+          <option value="50000">50,000</option>
+          <option value="100000">100,000</option>
+          <option value="250000">250,000</option>
+          <option value="500000">500,000</option>
+          <option value="1000000">1,000,000</option>
         </select>
       </label>
-      <button id="restart">Re-initialize (spectral)</button>
+      <label
+        >Neighbor search
+        <select id="algorithm">
+          <option value="auto">Auto</option>
+          <option value="exact">Exact</option>
+          <option value="nn-descent">NN-descent</option>
+        </select>
+      </label>
+      <label
+        >Initialization
+        <select id="init">
+          <option value="auto">Auto</option>
+          <option value="spectral">Spectral</option>
+          <option value="random">Random</option>
+        </select>
+      </label>
+      <button id="restart">Re-initialize</button>
+      <small id="hint" hidden
+        >Large fits run in a worker. Switch point counts to stop a run. Exact search compares every
+        pair.</small
+      >
       <div id="status">loading…</div>
       <div id="error"></div>
     </aside>

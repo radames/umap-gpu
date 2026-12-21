@@ -1,7 +1,7 @@
 {
   "name": "@radames/umap-gpu",
   "version": "0.0.0",
-  "description": "UMAP for the browser: exact k-NN and SGD on WebGPU, with a CPU fallback",
+  "description": "UMAP for the browser: exact or approximate k-NN and SGD on WebGPU, with a CPU fallback",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

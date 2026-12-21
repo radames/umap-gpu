@@ -63,7 +63,7 @@ umap.dispose();
 
 For small datasets (hundreds to a few thousand points) you can animate the
 optimization and re-lay out the data instantly when a parameter changes.
-`initializeFit()` computes the exact k-NN, graph and initial positions; `step()`
+`initializeFit()` computes the training k-NN, graph and initial positions; `step()`
 advances the layout a few epochs at a time; `getEmbedding()` reads the
 current positions:
 
@@ -102,12 +102,16 @@ optimization runs; `'auto'` uses the GPU from 512 points. See
 
 ### Demo
 
-The [live demo](https://radames.github.io/umap-gpu/demo/) lays out 2,000
-points in ten clusters while you watch. Move a slider and the layout carries
-on from where the points are. It runs on WebGPU when the browser has it and
-on the CPU otherwise; the page shows which one is in use.
+The [live demo](https://radames.github.io/umap-gpu/demo/) starts with 2,000
+points in ten clusters. The point selector goes up to 1,000,000. Above 10,000
+points the demo runs the model in a Web Worker. Switching point counts stops
+the current worker. Large runs cache only the requested neighbors, so raising
+the neighbor count can trigger a new search.
 
-The source is in `examples/realtime/`. `npm run dev` runs it locally.
+Use the search and initialization selectors to compare runs. In the demo,
+automatic initialization uses spectral below 500,000 points and random from
+500,000 onward. The library default remains spectral. For a local test, run
+`npm run dev` and open `/?points=100000` on the development server.
 
 ## Typed-Array Input
 

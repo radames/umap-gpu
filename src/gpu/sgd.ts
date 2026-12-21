@@ -18,12 +18,27 @@ export interface SGDParams {
 
 /**
  * Most epochs `GPUSgdRun.runEpochs()` submits before it waits for the GPU to
- * catch up. Every epoch is one queue submission; bounding the backlog keeps
- * the queue (and the latency of a later readback or abort) short in long runs.
+ * catch up. Bounding the backlog limits the latency of readback and abort.
  *
  * @internal
  */
 export const MAX_UNAWAITED_EPOCHS = 50;
+
+// Fit requests 10 epochs at a time. Cap the work per submission for large
+// graphs, so batching doesn't turn one command buffer into a long GPU task.
+const MAX_BATCH_EPOCHS = 10;
+// Allow a full batch for up to 2M edges with 2 components and 5 negatives.
+const MAX_BATCH_WORK = 240_000_000;
+const WORKGROUP_SIZE = 256;
+
+/** Cover a linear array with a nearly rectangular grid, including past the
+ * usual 65,535 workgroup (16,776,960 element) limit along X. @internal */
+export function sgdDispatchSize(length: number, limit: number): [number, number] {
+  const groups = Math.ceil(length / WORKGROUP_SIZE);
+  const y = Math.max(1, Math.ceil(groups / limit));
+  if (y > limit) throw new Error('GPU SGD exceeds the device workgroup limit');
+  return [Math.ceil(groups / y), y];
+}
 
 /**
  * GPU-accelerated SGD optimizer for UMAP embedding.
@@ -34,8 +49,7 @@ export const MAX_UNAWAITED_EPOCHS = 50;
  * edge, all steps of an epoch are computed from the positions at the start of
  * the epoch and then summed (a Jacobi-style update).
  *
- * Uses a two-pass design per epoch to eliminate write-write races on shared
- * vertex positions:
+ * Two dispatches per epoch eliminate write-write races on shared positions.
  *   Pass 1 (sgd.wgsl):           Each thread accumulates its attraction and
  *                                  repulsion gradients into an atomic<i32>
  *                                  forces buffer — no direct embedding writes.
@@ -43,8 +57,7 @@ export const MAX_UNAWAITED_EPOCHS = 50;
  *                                  force to the embedding and resets the
  *                                  accumulator to zero for the next epoch.
  *
- * Both passes are submitted in the same command encoder so WebGPU guarantees
- * sequential execution and storage-buffer visibility between them.
+ * One command encoder batches up to 10 epochs in a single compute pass.
  *
  * A run is split into `begin()` (upload) → `GPUSgdRun.runEpochs()` (any
  * number of times) → `GPUSgdRun.read()` → `GPUSgdRun.end()` (release), so a
@@ -84,7 +97,7 @@ export class GPUSgd {
    * @param nEpochs     - Total number of optimization epochs
    * @param params      - UMAP curve parameters and repulsion settings
    */
-  begin(
+  async begin(
     embedding: Float32Array,
     head: Uint32Array,
     tail: Uint32Array,
@@ -94,26 +107,47 @@ export class GPUSgd {
     nEpochs: number,
     params: SGDParams,
     rng: () => number = Math.random
-  ): GPUSgdRun {
+  ): Promise<GPUSgdRun> {
     if (!this.device) throw new Error('GPUSgd.begin(): call init() first');
-    return new GPUSgdRun(
-      this.device,
-      this.pipelines,
-      embedding,
-      head,
-      tail,
-      epochsPerSample,
-      nVertices,
-      nComponents,
-      nEpochs,
-      params,
-      rng
-    );
+    const device = this.device;
+    // Allocation errors can be asynchronous. Pop both scopes before yielding
+    // so concurrent runs sharing this device never intercept each other's errors.
+    device.pushErrorScope('out-of-memory');
+    device.pushErrorScope('validation');
+    let run: GPUSgdRun | undefined;
+    try {
+      try {
+        run = new GPUSgdRun(
+          device,
+          this.pipelines,
+          embedding,
+          head,
+          tail,
+          epochsPerSample,
+          nVertices,
+          nComponents,
+          nEpochs,
+          params,
+          rng
+        );
+      } finally {
+        const [validation, oom] = await Promise.all([
+          device.popErrorScope(),
+          device.popErrorScope(),
+        ]);
+        const error = oom ?? validation;
+        if (error) throw new Error('GPU SGD: ' + error.message);
+      }
+      return run;
+    } catch (err) {
+      run?.end();
+      throw err;
+    }
   }
 
   /**
    * Run all `nEpochs` of SGD on the GPU and return the optimized embedding.
-   * Calls `onProgress(epoch, nEpochs)` after each synchronisation point (every
+   * Calls `onProgress(epoch, nEpochs)` after each chunk (every
    * 10 epochs and after the last one). GPU buffers are released when it
    * returns or throws.
    */
@@ -129,7 +163,7 @@ export class GPUSgd {
     onProgress?: (epoch: number, nEpochs: number) => void,
     rng: () => number = Math.random
   ): Promise<Float32Array> {
-    const run = this.begin(
+    const run = await this.begin(
       embedding,
       head,
       tail,
@@ -160,20 +194,22 @@ export class GPUSgd {
  * @internal
  */
 export class GPUSgdRun {
-  /** Number of epochs submitted and completed so far. */
+  /** Number of epochs submitted so far. */
   epoch = 0;
   /** Epochs submitted since the last wait for the GPU. */
   private unawaited = 0;
   private ended = false;
   private readonly buffers: GPUBuffer[] = [];
   private readonly embeddingBuf: GPUBuffer;
-  private readonly sgdParamsBuf: GPUBuffer;
-  private readonly applyParamsBuf: GPUBuffer;
-  private readonly sgdBindGroup: GPUBindGroup;
-  private readonly applyBindGroup: GPUBindGroup;
+  private readonly paramsBuf: GPUBuffer;
+  private readonly paramsData: Uint32Array<ArrayBuffer>;
+  private readonly paramsFloat: Float32Array;
+  private readonly stride: number;
+  private readonly sgdGroups: GPUBindGroup[] = [];
+  private readonly applyGroups: GPUBindGroup[] = [];
+  private readonly sgdGrid: [number, number];
+  private readonly applyGrid: [number, number];
   private readonly alphas: Float64Array;
-  private readonly nEdges: number;
-  private readonly nEmbeddingElements: number;
   private readonly byteLength: number;
   private readBuf: GPUBuffer | null = null;
 
@@ -184,16 +220,25 @@ export class GPUSgdRun {
     head: Uint32Array,
     tail: Uint32Array,
     epochsPerSample: ArrayLike<number>,
-    private readonly nVertices: number,
-    private readonly nComponents: number,
+    nVertices: number,
+    nComponents: number,
     readonly nEpochs: number,
-    private readonly params: SGDParams,
+    params: SGDParams,
     rng: () => number
   ) {
     const nEdges = head.length;
-    this.nEdges = nEdges;
-    this.nEmbeddingElements = nVertices * nComponents;
     this.byteLength = embedding.byteLength;
+    const largest = Math.max(nEdges * 4, this.byteLength);
+    const limit = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
+    if (largest > limit) {
+      throw new Error(
+        `GPU SGD: a ${largest}-byte buffer exceeds the device's storage buffer limit (${limit} bytes)`
+      );
+    }
+    const maxGroups = device.limits.maxComputeWorkgroupsPerDimension;
+    this.sgdGrid = sgdDispatchSize(nEdges, maxGroups);
+    this.applyGrid = sgdDispatchSize(embedding.length, maxGroups);
+    this.alphas = alphaSchedule(params.learningRate ?? 1.0, nEpochs);
 
     try {
       // --- SGD pass buffers ---
@@ -203,76 +248,85 @@ export class GPUSgdRun {
       );
       const headBuf = this.makeBuffer(head, GPUBufferUsage.STORAGE);
       const tailBuf = this.makeBuffer(tail, GPUBufferUsage.STORAGE);
-      const eps32 = Float32Array.from(epochsPerSample);
-      const epsBuf = this.makeBuffer(eps32, GPUBufferUsage.STORAGE);
-
-      // umap-learn: epoch_of_next_sample = epochs_per_sample.copy() and
-      // epoch_of_next_negative_sample = epochs_per_sample / negative_sample_rate.
-      const epochNextBuf = this.makeBuffer(eps32, GPUBufferUsage.STORAGE);
-      const epochNextNeg = eps32.map((v) => v / params.negativeSampleRate);
-      const epochNextNegBuf = this.makeBuffer(epochNextNeg, GPUBufferUsage.STORAGE);
-      this.alphas = alphaSchedule(params.learningRate ?? 1.0, nEpochs);
-
-      const seeds = new Uint32Array(nEdges);
-      for (let i = 0; i < nEdges; i++) {
-        seeds[i] = (rng() * 0xffffffff) | 0;
+      // Fill the mapped buffers directly, avoiding three edge-sized CPU
+      // temporaries. Round the period to f32 before dividing, as in the shader.
+      const epsBuf = this.mappedStorage(nEdges);
+      const eps = new Float32Array(epsBuf.getMappedRange());
+      eps.set(epochsPerSample);
+      const epochNextBuf = this.makeBuffer(eps, GPUBufferUsage.STORAGE);
+      const epochNextNegBuf = this.mappedStorage(nEdges);
+      const nextNeg = new Float32Array(epochNextNegBuf.getMappedRange());
+      if (params.negativeSampleRate > 0) {
+        for (let i = 0; i < nEdges; i++) nextNeg[i] = eps[i] / params.negativeSampleRate;
       }
-      const seedsBuf = this.makeBuffer(seeds, GPUBufferUsage.STORAGE);
+      epochNextNegBuf.unmap();
+      epsBuf.unmap();
 
-      // Forces buffer: atomic<i32> accumulator, zero-initialized.
-      // Shared between the SGD pass (writes) and the apply-forces pass (reads+resets).
+      const seedsBuf = this.mappedStorage(nEdges);
+      const seeds = new Uint32Array(seedsBuf.getMappedRange());
+      for (let i = 0; i < nEdges; i++) seeds[i] = (rng() * 0xffffffff) | 0;
+      seedsBuf.unmap();
+
+      // WebGPU buffers start zeroed.
       const forcesBuf = this.track(
-        device.createBuffer({
-          size: this.nEmbeddingElements * 4,
-          usage: GPUBufferUsage.STORAGE,
-          mappedAtCreation: true,
-        })
+        device.createBuffer({ size: this.byteLength, usage: GPUBufferUsage.STORAGE })
       );
-      new Int32Array(forcesBuf.getMappedRange()).fill(0);
-      forcesBuf.unmap();
 
-      // SGD params uniform buffer: 4×u32 + 4×f32 = 32 bytes
-      this.sgdParamsBuf = this.track(
+      // One aligned uniform slot per epoch, shared by both passes. Offsets
+      // stay fixed, so 'auto' pipeline layouts and bind groups can be reused.
+      const work = nEdges * nComponents * (1 + params.negativeSampleRate);
+      const slots = Math.max(
+        1,
+        Math.min(nEpochs, MAX_BATCH_EPOCHS, Math.floor(MAX_BATCH_WORK / work))
+      );
+      const align = device.limits.minUniformBufferOffsetAlignment;
+      const size = 36; // Params: 4 u32 + 5 f32
+      this.stride = (Math.ceil(size / align) * align) / 4;
+      this.paramsData = new Uint32Array(slots * this.stride);
+      this.paramsFloat = new Float32Array(this.paramsData.buffer);
+      this.paramsBuf = this.track(
         device.createBuffer({
-          size: 32,
+          size: this.paramsData.byteLength,
           usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         })
       );
-
-      // Apply-forces params uniform buffer: u32 + f32 = 8 bytes (padded to 16 for alignment)
-      this.applyParamsBuf = this.track(
-        device.createBuffer({
-          size: 16,
-          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        })
-      );
-
-      // Bind groups are created once per run: they capture buffer references,
-      // not contents, so later writeBuffer() updates of the uniforms are seen
-      // by every dispatch.
-      this.sgdBindGroup = device.createBindGroup({
-        layout: pipelines.sgd.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: epsBuf } },
-          { binding: 1, resource: { buffer: headBuf } },
-          { binding: 2, resource: { buffer: tailBuf } },
-          { binding: 3, resource: { buffer: this.embeddingBuf } },
-          { binding: 4, resource: { buffer: epochNextBuf } },
-          { binding: 5, resource: { buffer: this.sgdParamsBuf } },
-          { binding: 6, resource: { buffer: seedsBuf } },
-          { binding: 7, resource: { buffer: forcesBuf } },
-          { binding: 8, resource: { buffer: epochNextNegBuf } },
-        ],
-      });
-
-      this.applyBindGroup = device.createBindGroup({
-        layout: pipelines.applyForces.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.embeddingBuf } },
-          { binding: 1, resource: { buffer: forcesBuf } },
-          { binding: 2, resource: { buffer: this.applyParamsBuf } },
-        ],
-      });
+      const sgdLayout = pipelines.sgd.getBindGroupLayout(0);
+      const applyLayout = pipelines.applyForces.getBindGroupLayout(0);
+      for (let slot = 0; slot < slots; slot++) {
+        const word = slot * this.stride;
+        this.paramsData.set([nEdges, nVertices, nComponents], word);
+        this.paramsFloat.set(
+          [params.a, params.b, params.gamma, params.negativeSampleRate],
+          word + 4
+        );
+        const uniform = { buffer: this.paramsBuf, offset: word * 4, size };
+        this.sgdGroups.push(
+          device.createBindGroup({
+            layout: sgdLayout,
+            entries: [
+              { binding: 0, resource: { buffer: epsBuf } },
+              { binding: 1, resource: { buffer: headBuf } },
+              { binding: 2, resource: { buffer: tailBuf } },
+              { binding: 3, resource: { buffer: this.embeddingBuf } },
+              { binding: 4, resource: { buffer: epochNextBuf } },
+              { binding: 5, resource: uniform },
+              { binding: 6, resource: { buffer: seedsBuf } },
+              { binding: 7, resource: { buffer: forcesBuf } },
+              { binding: 8, resource: { buffer: epochNextNegBuf } },
+            ],
+          })
+        );
+        this.applyGroups.push(
+          device.createBindGroup({
+            layout: applyLayout,
+            entries: [
+              { binding: 0, resource: { buffer: this.embeddingBuf } },
+              { binding: 1, resource: { buffer: forcesBuf } },
+              { binding: 2, resource: uniform },
+            ],
+          })
+        );
+      }
     } catch (err) {
       this.end();
       throw err;
@@ -297,50 +351,36 @@ export class GPUSgdRun {
     const { device } = this;
     const start = this.epoch;
     const end = Math.min(this.nEpochs, start + Math.max(0, Math.floor(count)));
-    const sgdParamsData = new ArrayBuffer(32);
-    const u32View = new Uint32Array(sgdParamsData);
-    const f32View = new Float32Array(sgdParamsData);
-    const applyParamsData = new ArrayBuffer(16);
-    const applyU32 = new Uint32Array(applyParamsData);
-    const applyF32 = new Float32Array(applyParamsData);
-
-    for (let epoch = start; epoch < end; epoch++) {
+    let epoch = start;
+    while (epoch < end) {
       this.assertLive();
-      // Write SGD params uniform
-      u32View[0] = this.nEdges;
-      u32View[1] = this.nVertices;
-      u32View[2] = this.nComponents;
-      u32View[3] = epoch;
-      f32View[4] = this.params.a;
-      f32View[5] = this.params.b;
-      f32View[6] = this.params.gamma;
-      f32View[7] = this.params.negativeSampleRate;
-      device.queue.writeBuffer(this.sgdParamsBuf, 0, sgdParamsData);
-
-      // Write apply-forces params uniform
-      applyU32[0] = this.nEmbeddingElements;
-      applyF32[1] = this.alphas[epoch];
-      device.queue.writeBuffer(this.applyParamsBuf, 0, applyParamsData);
-
-      // Submit both passes in one encoder: WebGPU guarantees sequential execution
-      // and storage-buffer visibility between compute passes within the same submit.
+      const batch = Math.min(
+        this.sgdGroups.length,
+        end - epoch,
+        MAX_UNAWAITED_EPOCHS - this.unawaited
+      );
       const encoder = device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      for (let slot = 0; slot < batch; slot++, epoch++) {
+        const word = slot * this.stride;
+        this.paramsData[word + 3] = epoch;
+        this.paramsFloat[word + 8] = this.alphas[epoch];
 
-      const sgdPass = encoder.beginComputePass();
-      sgdPass.setPipeline(this.pipelines.sgd);
-      sgdPass.setBindGroup(0, this.sgdBindGroup);
-      sgdPass.dispatchWorkgroups(Math.ceil(this.nEdges / 256));
-      sgdPass.end();
-
-      const applyPass = encoder.beginComputePass();
-      applyPass.setPipeline(this.pipelines.applyForces);
-      applyPass.setBindGroup(0, this.applyBindGroup);
-      applyPass.dispatchWorkgroups(Math.ceil(this.nEmbeddingElements / 256));
-      applyPass.end();
-
+        // Every compute dispatch is a separate usage scope. The next one
+        // sees the preceding writes, even inside the same compute pass.
+        pass.setPipeline(this.pipelines.sgd);
+        pass.setBindGroup(0, this.sgdGroups[slot]);
+        pass.dispatchWorkgroups(...this.sgdGrid);
+        pass.setPipeline(this.pipelines.applyForces);
+        pass.setBindGroup(0, this.applyGroups[slot]);
+        pass.dispatchWorkgroups(...this.applyGrid);
+      }
+      pass.end();
+      device.queue.writeBuffer(this.paramsBuf, 0, this.paramsData, 0, batch * this.stride);
       device.queue.submit([encoder.finish()]);
 
-      if (++this.unawaited >= MAX_UNAWAITED_EPOCHS) {
+      this.unawaited += batch;
+      if (this.unawaited >= MAX_UNAWAITED_EPOCHS) {
         this.unawaited = 0;
         await device.queue.onSubmittedWorkDone();
       }
@@ -395,14 +435,21 @@ export class GPUSgdRun {
     return buf;
   }
 
-  private makeBuffer(data: Float32Array | Uint32Array, usage: number): GPUBuffer {
-    const buf = this.track(
+  private mappedStorage(
+    length: number,
+    usage: GPUBufferUsageFlags = GPUBufferUsage.STORAGE
+  ): GPUBuffer {
+    return this.track(
       this.device.createBuffer({
-        size: data.byteLength,
+        size: length * 4,
         usage,
         mappedAtCreation: true,
       })
     );
+  }
+
+  private makeBuffer(data: Float32Array | Uint32Array, usage: number): GPUBuffer {
+    const buf = this.mappedStorage(data.length, usage);
     if (data instanceof Float32Array) {
       new Float32Array(buf.getMappedRange()).set(data);
     } else {

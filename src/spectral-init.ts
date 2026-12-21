@@ -2,6 +2,12 @@ import type { FuzzyGraph } from './fuzzy-set.js';
 import { metricDistance } from './metric.js';
 import type { UMAPMetric } from './metric.js';
 
+type SpectralInput = ArrayLike<ArrayLike<number>> | { data: Float32Array; dim: number };
+
+// Bound the dense centroid affinity matrix to 8 MiB and cap the quadratic
+// nearest-component scan. Beyond this limit, separate components on a grid.
+const MAX_SPECTRAL_COMPONENTS = 1024;
+
 /**
  * Spectral initialization of the low-dimensional embedding, following
  * umap-learn 0.6.1's default path (`spectral_layout` → `noisy_scale_coords` →
@@ -19,6 +25,7 @@ import type { UMAPMetric } from './metric.js';
  * laid out on its own and placed around a meta-layout of the components —
  * the spectral embedding of the component centroids when there are more than
  * 2 × nComponents components (`component_layout`), otherwise ± unit vectors.
+ * Above 1024 components, a shuffled grid replaces the dense centroid layout.
  * Components too small for a spectral layout get uniform random positions.
  *
  * Falls back to uniform(-10, 10) when there are fewer points than
@@ -38,7 +45,7 @@ export function spectralInit(
   n: number,
   nComponents: number,
   rng: () => number,
-  data?: ArrayLike<ArrayLike<number>> | null,
+  data?: SpectralInput | null,
   metric: UMAPMetric = 'euclidean'
 ): Float32Array {
   const coords = spectralLayout(graph, n, nComponents, rng, data ?? null, metric);
@@ -81,12 +88,34 @@ export function spectralLayout(
   n: number,
   dim: number,
   rng: () => number,
-  data: ArrayLike<ArrayLike<number>> | null,
+  data: SpectralInput | null,
   metric: UMAPMetric = 'euclidean'
 ): Float64Array {
   const { count, labels } = connectedComponents(graph, n);
-  if (count > 1) return multiComponentLayout(graph, n, count, labels, dim, rng, data, metric);
-  return connectedSpectralLayout(graph.rows, graph.cols, graph.vals, n, dim, rng);
+  // Fuzzy graphs are row-sorted; build the row boundaries once. The rare
+  // unsorted input still works via a stable counting sort.
+  const offsets = new Uint32Array(n + 1);
+  let sorted = true;
+  for (let e = 0; e < graph.rows.length; e++) {
+    const row = graph.rows[e];
+    offsets[row + 1]++;
+    if (e > 0 && row < graph.rows[e - 1]) sorted = false;
+  }
+  for (let i = 0; i < n; i++) offsets[i + 1] += offsets[i];
+  let { cols, vals } = graph;
+  if (!sorted) {
+    const fill = offsets.slice();
+    cols = new Uint32Array(cols.length);
+    vals = new Float32Array(vals.length);
+    for (let e = 0; e < graph.rows.length; e++) {
+      const dst = fill[graph.rows[e]]++;
+      cols[dst] = graph.cols[e];
+      vals[dst] = graph.vals[e];
+    }
+  }
+  const csr = { offsets, cols, vals };
+  if (count > 1) return multiComponentLayout(csr, n, count, labels, dim, rng, data, metric);
+  return connectedSpectralLayout(csr, n, dim, rng);
 }
 
 /** Uniform(-10, 10), umap-learn's fallback when spectral init is impossible. */
@@ -96,38 +125,97 @@ function uniformBox(n: number, dim: number, rng: () => number): Float64Array {
   return out;
 }
 
-/** Eigenvector layout of a connected graph given as a COO edge list. */
+// While filtering the trial subspace, read each sparse entry only once
+// per three vectors. The usual 2D embedding has 6 trial vectors.
+type BlockProduct = (x: Float64Array[], y: Float64Array[]) => void;
+
+interface Adjacency {
+  offsets: Uint32Array;
+  cols: Uint32Array;
+  vals: Float32Array;
+}
+
+/** Eigenvector layout of a connected graph, or one of its components. */
 function connectedSpectralLayout(
-  rows: ArrayLike<number>,
-  cols: ArrayLike<number>,
-  vals: ArrayLike<number>,
+  graph: Adjacency,
   n: number,
   dim: number,
-  rng: () => number
+  rng: () => number,
+  ids?: Uint32Array,
+  local?: Uint32Array
 ): Float64Array {
   if (n < dim + 1) return uniformBox(n, dim, rng);
 
-  // Degrees are column sums, as in umap-learn (the graph is symmetric).
-  const deg = new Float64Array(n);
-  for (let e = 0; e < rows.length; e++) deg[cols[e]] += vals[e];
+  // Convert just this component to local vertex ids. Only the column
+  // indices need remapping, and a single connected graph can reuse them.
+  const offsets = ids ? new Uint32Array(n + 1) : graph.offsets;
+  const trivial = new Float64Array(n);
   const invSqrt = new Float64Array(n);
-  for (let i = 0; i < n; i++) invSqrt[i] = 1 / Math.sqrt(deg[i]);
-  const w = new Float64Array(rows.length);
-  for (let e = 0; e < rows.length; e++) w[e] = vals[e] * invSqrt[rows[e]] * invSqrt[cols[e]];
+  for (let i = 0; i < n; i++) {
+    const row = ids ? ids[i] : i;
+    const start = graph.offsets[row];
+    const end = graph.offsets[row + 1];
+    if (ids) offsets[i + 1] = offsets[i] + end - start;
+    let degree = 0;
+    for (let e = start; e < end; e++) degree += graph.vals[e];
+    trivial[i] = Math.sqrt(degree);
+    invSqrt[i] = 1 / trivial[i];
+  }
+  const cols = local ? new Uint32Array(offsets[n]) : graph.cols;
+  const w = new Float64Array(offsets[n]);
+  for (let i = 0; i < n; i++) {
+    const row = ids ? ids[i] : i;
+    let dst = offsets[i];
+    for (let e = graph.offsets[row]; e < graph.offsets[row + 1]; e++) {
+      if (local) cols[dst] = local[graph.cols[e]];
+      w[dst] = graph.vals[e] * invSqrt[i] * invSqrt[cols[dst]];
+      dst++;
+    }
+  }
 
   // A = D^-1/2 W D^-1/2; the smallest eigenvalues of L = I - A are its largest.
   const matvec = (x: Float64Array, y: Float64Array) => {
-    y.fill(0);
-    for (let e = 0; e < rows.length; e++) y[rows[e]] += w[e] * x[cols[e]];
+    for (let r = 0; r < n; r++) {
+      let sum = 0;
+      const end = offsets[r + 1];
+      for (let e = offsets[r]; e < end; e++) sum += w[e] * x[cols[e]];
+      y[r] = sum;
+    }
   };
-  const trivial = new Float64Array(n);
-  for (let i = 0; i < n; i++) trivial[i] = Math.sqrt(deg[i]);
 
-  const vecs = nonTrivialEigenvectors(n, dim, matvec, trivial, rng, () => {
-    const dense = new Float64Array(n * n);
-    for (let e = 0; e < rows.length; e++) dense[rows[e] * n + cols[e]] += w[e];
-    return dense;
-  });
+  const triple: BlockProduct = ([x0, x1, x2], [y0, y1, y2]) => {
+    for (let r = 0; r < n; r++) {
+      let a = 0,
+        b = 0,
+        c = 0;
+      const end = offsets[r + 1];
+      for (let e = offsets[r]; e < end; e++) {
+        const j = cols[e];
+        const v = w[e];
+        a += v * x0[j];
+        b += v * x1[j];
+        c += v * x2[j];
+      }
+      y0[r] = a;
+      y1[r] = b;
+      y2[r] = c;
+    }
+  };
+  const vecs = nonTrivialEigenvectors(
+    n,
+    dim,
+    matvec,
+    trivial,
+    rng,
+    () => {
+      const dense = new Float64Array(n * n);
+      for (let r = 0; r < n; r++) {
+        for (let e = offsets[r]; e < offsets[r + 1]; e++) dense[r * n + cols[e]] += w[e];
+      }
+      return dense;
+    },
+    triple
+  );
   if (!vecs) return uniformBox(n, dim, rng);
 
   const out = new Float64Array(n * dim);
@@ -140,17 +228,17 @@ function connectedSpectralLayout(
 
 /** umap-learn's `multi_component_layout`. */
 function multiComponentLayout(
-  graph: FuzzyGraph,
+  graph: Adjacency,
   n: number,
   count: number,
   labels: Int32Array,
   dim: number,
   rng: () => number,
-  data: ArrayLike<ArrayLike<number>> | null,
+  data: SpectralInput | null,
   metric: UMAPMetric
 ): Float64Array {
   let meta: Float64Array;
-  if (count > 2 * dim) {
+  if (count > 2 * dim || count > MAX_SPECTRAL_COMPONENTS) {
     meta = componentLayout(data, count, labels, dim, rng, metric);
   } else {
     // ± unit vectors: k = ceil(count / 2) axes, then their negatives.
@@ -159,31 +247,22 @@ function multiComponentLayout(
     for (let c = 0; c < count; c++) meta[c * dim + (c % k)] = c < k ? 1 : -1;
   }
 
-  // Bucket vertices and edges by component.
-  const members: number[][] = Array.from({ length: count }, () => []);
-  const local = new Int32Array(n);
-  for (let i = 0; i < n; i++) {
-    local[i] = members[labels[i]].length;
-    members[labels[i]].push(i);
-  }
-  const edges: { rows: number[]; cols: number[]; vals: number[] }[] = Array.from(
-    { length: count },
-    () => ({ rows: [], cols: [], vals: [] })
-  );
-  for (let e = 0; e < graph.rows.length; e++) {
-    const r = graph.rows[e];
-    const c = graph.cols[e];
-    const bucket = edges[labels[r]];
-    bucket.rows.push(local[r]);
-    bucket.cols.push(local[c]);
-    bucket.vals.push(graph.vals[e]);
-  }
+  // Bucket only vertex ids. Edges stay in the original graph and are
+  // visited via row offsets when a component actually needs a solve.
+  const starts = new Uint32Array(count + 1);
+  const local = new Uint32Array(n);
+  const members = new Uint32Array(n);
+  for (let i = 0; i < n; i++) local[i] = starts[labels[i] + 1]++;
+  for (let c = 0; c < count; c++) starts[c + 1] += starts[c];
+  for (let i = 0; i < n; i++) members[starts[labels[i]] + local[i]] = i;
 
   const out = new Float64Array(n * dim);
   for (let label = 0; label < count; label++) {
     // Half the distance to the nearest other component's meta position.
-    let nearest = Infinity;
-    for (let o = 0; o < count; o++) {
+    // Grid cells are one unit apart, so no all-pairs scan is needed.
+    const grid = count > MAX_SPECTRAL_COMPONENTS;
+    let nearest = grid ? 1 : Infinity;
+    for (let o = 0; !grid && o < count; o++) {
       let d2 = 0;
       for (let d = 0; d < dim; d++) {
         const diff = meta[label * dim + d] - meta[o * dim + d];
@@ -193,17 +272,17 @@ function multiComponentLayout(
     }
     const dataRange = Number.isFinite(nearest) ? nearest / 2 : 1;
 
-    const ids = members[label];
-    const size = ids.length;
+    const size = starts[label + 1] - starts[label];
     if (size < 2 * dim || size <= dim + 1) {
-      for (const i of ids) {
+      for (let t = starts[label]; t < starts[label + 1]; t++) {
+        const i = members[t];
         for (let d = 0; d < dim; d++) {
           out[i * dim + d] = -dataRange + 2 * dataRange * rng() + meta[label * dim + d];
         }
       }
     } else {
-      const { rows, cols, vals } = edges[label];
-      const sub = connectedSpectralLayout(rows, cols, vals, size, dim, rng);
+      const ids = members.subarray(starts[label], starts[label + 1]);
+      const sub = connectedSpectralLayout(graph, size, dim, rng, ids, local);
       let maxAbs = 0;
       for (let t = 0; t < sub.length; t++) maxAbs = Math.max(maxAbs, Math.abs(sub[t]));
       const expansion = maxAbs > 0 ? dataRange / maxAbs : 1;
@@ -227,7 +306,7 @@ function multiComponentLayout(
  * @internal
  */
 export function componentLayout(
-  data: ArrayLike<ArrayLike<number>> | null,
+  data: SpectralInput | null,
   count: number,
   labels: Int32Array,
   dim: number,
@@ -235,19 +314,40 @@ export function componentLayout(
   metric: UMAPMetric
 ): Float64Array {
   const out = new Float64Array(count * dim);
+  if (count > MAX_SPECTRAL_COMPONENTS) {
+    // Randomly assign components to disjoint cells, avoiding a dependence
+    // on input order. This needs O(count * dim) time and space.
+    const side = Math.ceil(count ** (1 / dim));
+    const cells = new Uint32Array(count);
+    for (let c = 0; c < count; c++) {
+      const j = Math.floor(rng() * (c + 1));
+      cells[c] = cells[j];
+      cells[j] = c;
+    }
+    for (let c = 0; c < count; c++) {
+      let cell = cells[c];
+      for (let d = 0; d < dim; d++) {
+        out[c * dim + d] = cell % side;
+        cell = Math.floor(cell / side);
+      }
+    }
+    return out;
+  }
   if (!data) {
     for (let i = 0; i < out.length; i++) out[i] = rng() * 10;
     return out;
   }
 
-  const nFeatures = data[0].length;
+  const flat = 'data' in data;
+  const nFeatures = flat ? data.dim : data[0].length;
   const centroids = new Float64Array(count * nFeatures);
   const sizes = new Float64Array(count);
   for (let i = 0; i < labels.length; i++) {
     const c = labels[i];
     sizes[c]++;
-    const row = data[i];
-    for (let f = 0; f < nFeatures; f++) centroids[c * nFeatures + f] += row[f];
+    const row = flat ? data.data : data[i];
+    const offset = flat ? i * nFeatures : 0;
+    for (let f = 0; f < nFeatures; f++) centroids[c * nFeatures + f] += row[offset + f];
   }
   for (let c = 0; c < count; c++) {
     for (let f = 0; f < nFeatures; f++) centroids[c * nFeatures + f] /= sizes[c];
@@ -280,7 +380,7 @@ export function componentLayout(
     for (let b = 0; b < count; b++) s += W[a * count + b];
     dd[a] = s > 0 ? Math.sqrt(s) : 1;
   }
-  const A = new Float64Array(count * count);
+  const A = W; // Normalize the affinity matrix in place.
   for (let a = 0; a < count; a++) {
     for (let b = 0; b < count; b++) A[a * count + b] = W[a * count + b] / (dd[a] * dd[b]);
   }
@@ -326,18 +426,11 @@ function connectedComponents(graph: FuzzyGraph, n: number): { count: number; lab
     const b = find(graph.cols[e]);
     if (a !== b) parent[Math.max(a, b)] = Math.min(a, b);
   }
-  const labels = new Int32Array(n);
-  const rootLabel = new Map<number, number>();
-  for (let i = 0; i < n; i++) {
-    const r = find(i);
-    let l = rootLabel.get(r);
-    if (l === undefined) {
-      l = rootLabel.size;
-      rootLabel.set(r, l);
-    }
-    labels[i] = l;
-  }
-  return { count: rootLabel.size, labels };
+  // Union always chose the smaller root, so any non-root can read the
+  // already assigned label of its parent. Reuse the parent array in place.
+  let count = 0;
+  for (let i = 0; i < n; i++) parent[i] = parent[i] === i ? count++ : parent[parent[i]];
+  return { count, labels: parent };
 }
 
 /** Make the entry of largest magnitude positive (sklearn's sign convention). */
@@ -379,7 +472,8 @@ function nonTrivialEigenvectors(
   matvec: (x: Float64Array, y: Float64Array) => void,
   trivial: Float64Array,
   rng: () => number,
-  dense: () => Float64Array
+  dense: () => Float64Array,
+  triple?: BlockProduct
 ): Float64Array[] | null {
   let vecs: Float64Array[];
   if (n <= DENSE_MAX) {
@@ -398,7 +492,7 @@ function nonTrivialEigenvectors(
     );
     vecs = cols.slice(1, k + 1);
   } else {
-    vecs = chebyshevSubspace(n, k, matvec, trivial, rng);
+    vecs = chebyshevSubspace(n, k, matvec, trivial, rng, triple);
   }
   for (const v of vecs) for (const x of v) if (!Number.isFinite(x)) return null;
   return vecs;
@@ -467,29 +561,45 @@ function chebyshevSubspace(
   k: number,
   matvec: (x: Float64Array, y: Float64Array) => void,
   trivial: Float64Array,
-  rng: () => number
+  rng: () => number,
+  triple?: BlockProduct
 ): Float64Array[] {
   const p = Math.min(n - 1, Math.max(2 * k, k + 4));
   const u0 = trivial.slice();
   normalize(u0);
   const randn = gaussian(rng);
 
-  const op = (x: Float64Array, y: Float64Array) => {
-    matvec(x, y);
+  const project = (y: Float64Array) => {
     const proj = dot(u0, y);
     for (let i = 0; i < n; i++) y[i] -= proj * u0[i];
   };
 
-  let X: Float64Array[] = Array.from({ length: p }, () => {
+  const op = (x: Float64Array, y: Float64Array) => {
+    matvec(x, y);
+    project(y);
+  };
+  const apply: BlockProduct = (X, Y) => {
+    if (triple && X.length === 3) triple(X, Y);
+    else for (let j = 0; j < X.length; j++) matvec(X[j], Y[j]);
+    for (let j = 0; j < X.length; j++) project(Y[j]);
+  };
+  const X: Float64Array[] = Array.from({ length: p }, () => {
     const v = new Float64Array(n);
     for (let i = 0; i < n; i++) v[i] = randn();
     return v;
   });
   orthonormalize(X, u0, randn);
-  let { vectors, values } = rayleighRitz(X, op, n);
-  X = vectors;
-
-  const tmp = new Float64Array(n);
+  // The filter and Ritz solve share scratch space. Both update X in place.
+  const width = triple ? 3 : 1;
+  const work = Array.from({ length: width }, () => new Float64Array(n));
+  const scratch = Array.from({ length: width }, () => new Float64Array(n));
+  const blocks = [];
+  for (let j = 0; j < p; j += width) {
+    const vectors = X.slice(j, j + width);
+    blocks.push({ vectors, tmp: work.slice(0, vectors.length) });
+  }
+  const tmp = work[0];
+  let values = rayleighRitz(X, op, tmp);
   for (let iter = 0; iter < MAX_ITERATIONS; iter++) {
     // Residuals of the wanted Ritz pairs.
     let converged = true;
@@ -508,71 +618,80 @@ function chebyshevSubspace(
     if (converged) break;
 
     const cut = Math.max(-1 + 1e-6, Math.min(values[p - 1], 1 - 1e-6));
-    X = X.map((x) => chebyshevFilter(x, op, n, -1, cut));
+    for (const block of blocks) chebyshevFilter(block.vectors, apply, block.tmp, scratch, -1, cut);
     orthonormalize(X, u0, randn);
-    ({ vectors, values } = rayleighRitz(X, op, n));
-    X = vectors;
+    values = rayleighRitz(X, op, tmp);
   }
   return X.slice(0, k);
 }
 
 /** p_m(A) x with p_m the degree-m Chebyshev polynomial mapped to [lo, hi]. */
 function chebyshevFilter(
-  x: Float64Array,
-  op: (x: Float64Array, y: Float64Array) => void,
-  n: number,
+  X: Float64Array[],
+  apply: BlockProduct,
+  work: Float64Array[],
+  ax: Float64Array[],
   lo: number,
   hi: number
-): Float64Array {
+): void {
+  const n = X[0].length;
   const e = (hi - lo) / 2;
   const c = (hi + lo) / 2;
-  let prev = x.slice();
-  let cur = new Float64Array(n);
-  op(prev, cur);
-  for (let i = 0; i < n; i++) cur[i] = (cur[i] - c * prev[i]) / e;
+  let prev = X;
+  let cur = work;
+  apply(prev, cur);
+  for (let j = 0; j < X.length; j++) {
+    const out = cur[j],
+      input = prev[j];
+    for (let i = 0; i < n; i++) out[i] = (out[i] - c * input[i]) / e;
+  }
   for (let deg = 2; deg <= CHEB_DEGREE; deg++) {
-    const next = prev; // reuse the buffer that is no longer needed
-    const ax = new Float64Array(n);
-    op(cur, ax);
-    for (let i = 0; i < n; i++) next[i] = (2 * (ax[i] - c * cur[i])) / e - prev[i];
+    apply(cur, ax);
+    for (let j = 0; j < X.length; j++) {
+      const out = prev[j],
+        input = cur[j],
+        prod = ax[j];
+      for (let i = 0; i < n; i++) out[i] = (2 * (prod[i] - c * input[i])) / e - out[i];
+    }
+    const next = prev;
     prev = cur;
     cur = next;
   }
-  return cur;
+  if (cur !== X) for (let j = 0; j < X.length; j++) X[j].set(cur[j]);
 }
 
 /** Ritz vectors/values of the operator on span(X) (X orthonormal), descending. */
 function rayleighRitz(
   X: Float64Array[],
   op: (x: Float64Array, y: Float64Array) => void,
-  n: number
-): { vectors: Float64Array[]; values: number[] } {
+  tmp: Float64Array
+): number[] {
   const p = X.length;
-  const AX = X.map((x) => {
-    const y = new Float64Array(n);
-    op(x, y);
-    return y;
-  });
   const H = new Float64Array(p * p);
+  // Stream one AX column at a time instead of retaining p full vectors.
+  for (let b = 0; b < p; b++) {
+    op(X[b], tmp);
+    for (let a = 0; a < p; a++) H[a * p + b] = dot(X[a], tmp);
+  }
   for (let a = 0; a < p; a++) {
-    for (let b = a; b < p; b++) {
-      const v = (dot(X[a], AX[b]) + dot(X[b], AX[a])) / 2;
-      H[a * p + b] = H[b * p + a] = v;
+    for (let b = a + 1; b < p; b++) {
+      H[a * p + b] = H[b * p + a] = (H[a * p + b] + H[b * p + a]) / 2;
     }
   }
   const { values, vectors } = jacobiEigen(H, p);
   const order = Array.from(values.keys()).sort((a, b) => values[b] - values[a]);
-  const outVectors = order.map((c) => {
-    const v = new Float64Array(n);
-    for (let a = 0; a < p; a++) {
-      const coef = vectors[a * p + c];
-      if (coef === 0) continue;
-      const xa = X[a];
-      for (let i = 0; i < n; i++) v[i] += coef * xa[i];
+  // Rotate all p columns row by row; each row is independent.
+  const row = new Float64Array(p);
+  for (let i = 0; i < tmp.length; i++) {
+    for (let a = 0; a < p; a++) row[a] = X[a][i];
+    for (let j = 0; j < p; j++) {
+      let sum = 0;
+      const c = order[j];
+      for (let a = 0; a < p; a++) sum += vectors[a * p + c] * row[a];
+      X[j][i] = sum;
     }
-    return v;
-  });
-  return { vectors: outVectors, values: order.map((c) => values[c]) };
+  }
+  return order.map((c) => values[c]);
 }
 
 /**

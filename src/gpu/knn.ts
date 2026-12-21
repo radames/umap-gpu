@@ -8,10 +8,11 @@
  *
  * @internal
  */
+import { runGpuBatches } from './batches.js';
 import { getKnnPipeline } from './device.js';
 import type { KnnKernel } from '../metric.js';
 
-/** Row-major matrix of `n` rows zero-padded to `dim4 * 4` floats (a multiple of 16). @internal */
+/** Row-major input and its padded GPU stride in vec4s. @internal */
 export interface PackedRows {
   data: Float32Array;
   n: number;
@@ -26,25 +27,9 @@ export interface GpuKnnResult {
   dists: Float32Array;
 }
 
-/** Pad the `n × dim` row-major matrix `data` to rows of a multiple of 16 floats. @internal */
+/** Plan the zero-padding to a multiple of 16 floats, applied during upload. @internal */
 export function packRows(data: Float32Array, n: number, dim: number): PackedRows {
-  const dim4 = Math.ceil(dim / 16) * 4;
-  const stride = dim4 * 4;
-  if (stride === dim) return { data, n, dim, dim4 };
-  const out = new Float32Array(n * stride);
-  for (let i = 0; i < n; i++) out.set(data.subarray(i * dim, (i + 1) * dim), i * stride);
-  return { data: out, n, dim, dim4 };
-}
-
-/**
- * Bytes of the largest buffer `gpuKnn` would create, to compare with the
- * device's `maxStorageBufferBindingSize` and `maxBufferSize`.
- *
- * @internal
- */
-export function gpuKnnMaxBufferBytes(nTrain: number, nQueries: number, dim: number, k: number) {
-  const rowBytes = Math.ceil(dim / 16) * 64;
-  return Math.max(nTrain * rowBytes, nQueries * rowBytes, nQueries * k * 4);
+  return { data, n, dim, dim4: Math.ceil(dim / 16) * 4 };
 }
 
 /** @internal */
@@ -61,16 +46,25 @@ export interface GpuKnnOptions {
    * caches while all queries scan them. Default: about 1 MiB of rows.
    */
   tileRows?: number;
+  /** Optional tighter limit for streaming on low-memory devices. */
+  bufferBytes?: number;
+  /** Checked at readbacks and when draining the queue in a large search. */
+  signal?: AbortSignal;
 }
 
-const FLT_MAX = 3.4028234663852886e38;
+const MiB = 1 << 20;
+// Keep a bounded amount of work in flight, including temporary staging copies
+// from writeBuffer. A smaller search needs no queue wait before readback.
+const MAX_QUEUED_WORK = 32e9;
+const MAX_QUEUED_UPLOAD = 128 * MiB;
 const WORKGROUP_SIZE = 64;
 
 /**
  * Exact k-NN of `queries` (default: the training rows themselves, each with
  * itself at column 0) among `train`. Requires `1 <= k <= train.n`.
  *
- * Throws if a buffer would exceed the device's limits, and rejects if the
+ * Streams matrices in batches, requiring only a single input and result
+ * row to fit the device buffer size limits. Rejects if the
  * device reports a validation or out-of-memory error, or is lost before the
  * result is read back. Every buffer it creates is destroyed before it
  * returns.
@@ -86,50 +80,59 @@ export async function gpuKnn(
 ): Promise<GpuKnnResult> {
   const selfFirst = queries === null;
   const q = queries ?? train;
-  if (q.dim4 !== train.dim4) throw new Error('gpuKnn: dimension mismatch');
+  if (q.dim !== train.dim || q.dim4 !== train.dim4) throw new Error('gpuKnn: dimension mismatch');
   if (!Number.isInteger(k) || k < 1 || k > train.n) {
     throw new Error(`gpuKnn: k must be an integer in [1, ${train.n}], got ${k}`);
   }
-  const largest = gpuKnnMaxBufferBytes(train.n, q.n, train.dim, k);
-  const limit = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
+  const rowBytes = train.dim4 * 16;
+  const limit = Math.min(
+    device.limits.maxStorageBufferBindingSize,
+    device.limits.maxBufferSize,
+    opts.bufferBytes ?? Infinity
+  );
+  const largest = Math.max(rowBytes, k * 4);
   if (largest > limit) {
     throw new Error(
-      `gpuKnn: a ${largest}-byte buffer exceeds the device's storage buffer limit (${limit} bytes)`
+      `gpuKnn: a ${largest}-byte row exceeds the device's storage buffer limit (${limit} bytes)`
     );
   }
-
+  // At most two 64 MiB input buffers, plus two 16 MiB results and their
+  // readback buffers. Allow a single wider row when the device supports it.
+  const inputRows = Math.max(1, Math.floor(Math.min(limit, 64 * MiB) / rowBytes));
+  const outputRows = Math.max(1, Math.floor(Math.min(limit, 16 * MiB) / (k * 4)));
+  const trainRows = Math.min(train.n, inputRows);
+  const queryRows = Math.min(q.n, inputRows, outputRows);
+  const shared = selfFirst && queryRows === train.n;
+  opts.signal?.throwIfAborted();
   const pipeline = await getKnnPipeline(device, opts.kernel ?? 'sqeuclidean');
-
-  // Everything from here to the last submit is synchronous, so the error
-  // scopes catch only this function's calls.
+  const indices = new Uint32Array(q.n * k);
+  const dists = new Float32Array(q.n * k);
   const owned: GPUBuffer[] = [];
-  const outBytes = q.n * k * 4;
-  let readBuffers: [GPUBuffer, GPUBuffer] | null = null;
-  let mapped: Promise<unknown> | null = null;
-  let setupError: unknown = null;
-  device.pushErrorScope('out-of-memory');
-  device.pushErrorScope('validation');
+
   try {
-    const create = (size: number, usage: GPUBufferUsageFlags, mappedAtCreation = false) => {
-      const buf = device.createBuffer({ size: Math.max(16, size), usage, mappedAtCreation });
+    await runGpuBatches(device, batches(), opts.signal);
+    return { indices, dists };
+  } finally {
+    for (const b of owned) b.destroy();
+  }
+
+  function* batches(): Generator<Promise<unknown>, void> {
+    const create = (size: number, usage: GPUBufferUsageFlags) => {
+      const buf = device.createBuffer({ size: Math.max(16, size), usage });
       owned.push(buf);
       return buf;
     };
-    const upload = (rows: PackedRows): GPUBuffer => {
-      const buf = create(rows.data.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-      device.queue.writeBuffer(buf, 0, rows.data as Float32Array<ArrayBuffer>);
-      return buf;
-    };
-    const trainBuf = upload(train);
-    const queryBuf = selfFirst ? trainBuf : upload(q);
-    const idxBuf = create(outBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
-    // Every list starts full of FLT_MAX sentinels (see knn.wgsl).
-    const distBuf = create(outBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, true);
-    new Float32Array(distBuf.getMappedRange()).fill(FLT_MAX);
-    distBuf.unmap();
-    const idxRead = create(outBytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
-    const distRead = create(outBytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
-    const uniform = create(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    const input = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    const output = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
+    const readback = GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST;
+    const outBytes = queryRows * k * 4;
+    const trainBuf = create(trainRows * rowBytes, input);
+    const queryBuf = shared ? trainBuf : create(queryRows * rowBytes, input);
+    const idxBuf = create(outBytes, output);
+    const distBuf = create(outBytes, output);
+    const idxRead = create(outBytes, readback);
+    const distRead = create(outBytes, readback);
+    const uniform = create(48, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     const bindGroup = device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -141,61 +144,106 @@ export async function gpuKnn(
       ],
     });
 
-    const rowBytes = train.dim4 * 16;
-    const tileRows = Math.max(
-      1,
-      Math.min(train.n, opts.tileRows ?? Math.ceil((1 << 20) / rowBytes))
-    );
+    const tileRows = Math.max(1, opts.tileRows ?? Math.ceil(MiB / rowBytes));
     const budget = opts.workPerDispatch ?? 2e9;
     const maxRows = device.limits.maxComputeWorkgroupsPerDimension * WORKGROUP_SIZE;
-    const params = new Uint32Array(8);
-    // Tiles in ascending order: the shader's tie rule relies on it.
-    for (let trainStart = 0; trainStart < train.n; trainStart += tileRows) {
-      const trainEnd = Math.min(train.n, trainStart + tileRows);
-      const perRow = (trainEnd - trainStart) * train.dim4;
-      const rowsPerDispatch = Math.min(
-        maxRows,
-        Math.max(WORKGROUP_SIZE, Math.floor(budget / perRow / WORKGROUP_SIZE) * WORKGROUP_SIZE)
-      );
-      for (let rowOffset = 0; rowOffset < q.n; rowOffset += rowsPerDispatch) {
-        const rows = Math.min(rowsPerDispatch, q.n - rowOffset);
-        params.set([q.n, train.dim4, k, rowOffset, selfFirst ? 1 : 0, trainStart, trainEnd, 0]);
-        // Queue writes and submits run in order, so each dispatch sees its own
-        // parameters.
-        device.queue.writeBuffer(uniform, 0, params);
-        const encoder = device.createCommandEncoder();
-        const pass = encoder.beginComputePass();
-        pass.setPipeline(pipeline);
-        pass.setBindGroup(0, bindGroup);
-        pass.dispatchWorkgroups(Math.ceil(rows / WORKGROUP_SIZE));
-        pass.end();
-        device.queue.submit([encoder.finish()]);
+    const params = new Uint32Array(9);
+    // A single scratch block handles unaligned data. Both input sets have
+    // the same dimension, so the trailing zeros never need to be rewritten.
+    const stride = rowBytes / 4;
+    const scratchRows = Math.min(
+      Math.max(trainRows, queryRows),
+      Math.max(1, Math.floor((4 * MiB) / rowBytes))
+    );
+    const scratch = train.dim === stride ? null : new Float32Array(scratchRows * stride);
+    const upload = (buf: GPUBuffer, rows: PackedRows, start: number, count: number) => {
+      if (!scratch) {
+        device.queue.writeBuffer(
+          buf,
+          0,
+          rows.data as Float32Array<ArrayBuffer>,
+          start * stride,
+          count * stride
+        );
+        return;
       }
-    }
-    const copy = device.createCommandEncoder();
-    copy.copyBufferToBuffer(idxBuf, 0, idxRead, 0, outBytes);
-    copy.copyBufferToBuffer(distBuf, 0, distRead, 0, outBytes);
-    device.queue.submit([copy.finish()]);
-    readBuffers = [idxRead, distRead];
-    mapped = Promise.all([idxRead.mapAsync(GPUMapMode.READ), distRead.mapAsync(GPUMapMode.READ)]);
-    // Awaited after the error scopes; don't report it as unhandled meanwhile.
-    mapped.catch(() => {});
-  } catch (err) {
-    setupError = err;
-  }
-  const scopes = Promise.all([device.popErrorScope(), device.popErrorScope()]);
+      for (let offset = 0; offset < count; offset += scratchRows) {
+        const take = Math.min(scratchRows, count - offset);
+        for (let i = 0; i < take; i++) {
+          const src = (start + offset + i) * rows.dim;
+          scratch.set(rows.data.subarray(src, src + rows.dim), i * stride);
+        }
+        device.queue.writeBuffer(buf, offset * rowBytes, scratch, 0, take * stride);
+      }
+    };
 
-  try {
-    const [validation, oom] = await scopes;
-    if (setupError) throw setupError;
-    const error = oom ?? validation;
-    if (error) throw new Error(`gpuKnn: ${error.message}`);
-    await mapped;
-    const [idxRead, distRead] = readBuffers!;
-    const indices = new Uint32Array(idxRead.getMappedRange().slice(0));
-    const dists = new Float32Array(distRead.getMappedRange().slice(0));
-    return { indices, dists };
-  } finally {
-    for (const b of owned) b.destroy();
+    for (let queryOffset = 0; queryOffset < q.n; queryOffset += queryRows) {
+      const queryCount = Math.min(queryRows, q.n - queryOffset);
+      if (!shared) upload(queryBuf, q, queryOffset, queryCount);
+      let uploaded = shared ? 0 : queryCount * rowBytes;
+      let work = 0;
+      // Visit training rows in ascending order across uploads and tiles to
+      // preserve the shader's index tie-break. A resident matrix uploads once.
+      for (let trainOffset = 0; trainOffset < train.n; trainOffset += trainRows) {
+        const trainCount = Math.min(trainRows, train.n - trainOffset);
+        if (queryOffset === 0 || trainRows < train.n) {
+          if (uploaded + trainCount * rowBytes > MAX_QUEUED_UPLOAD) {
+            yield device.queue.onSubmittedWorkDone();
+            work = uploaded = 0;
+          }
+          upload(trainBuf, train, trainOffset, trainCount);
+          uploaded += trainCount * rowBytes;
+        }
+        for (let start = 0; start < trainCount; start += tileRows) {
+          const end = Math.min(trainCount, start + tileRows);
+          const perRow = (end - start) * train.dim4;
+          const rowsPerDispatch = Math.min(
+            maxRows,
+            Math.max(WORKGROUP_SIZE, Math.floor(budget / perRow / WORKGROUP_SIZE) * WORKGROUP_SIZE)
+          );
+          for (let offset = 0; offset < queryCount; offset += rowsPerDispatch) {
+            const rows = Math.min(rowsPerDispatch, queryCount - offset);
+            if (work >= MAX_QUEUED_WORK) {
+              yield device.queue.onSubmittedWorkDone();
+              work = uploaded = 0;
+            }
+            params.set([
+              queryCount,
+              train.dim4 / 4,
+              k,
+              offset,
+              selfFirst ? 1 : 0,
+              start,
+              end,
+              trainOffset,
+              queryOffset,
+            ]);
+            device.queue.writeBuffer(uniform, 0, params);
+            const encoder = device.createCommandEncoder();
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(pipeline);
+            pass.setBindGroup(0, bindGroup);
+            pass.dispatchWorkgroups(Math.ceil(rows / WORKGROUP_SIZE));
+            pass.end();
+            device.queue.submit([encoder.finish()]);
+            work += rows * perRow;
+          }
+        }
+      }
+
+      const bytes = queryCount * k * 4;
+      const copy = device.createCommandEncoder();
+      copy.copyBufferToBuffer(idxBuf, 0, idxRead, 0, bytes);
+      copy.copyBufferToBuffer(distBuf, 0, distRead, 0, bytes);
+      device.queue.submit([copy.finish()]);
+      yield Promise.all([
+        idxRead.mapAsync(GPUMapMode.READ, 0, bytes),
+        distRead.mapAsync(GPUMapMode.READ, 0, bytes),
+      ]);
+      indices.set(new Uint32Array(idxRead.getMappedRange(0, bytes)), queryOffset * k);
+      dists.set(new Float32Array(distRead.getMappedRange(0, bytes)), queryOffset * k);
+      idxRead.unmap();
+      distRead.unmap();
+    }
   }
 }

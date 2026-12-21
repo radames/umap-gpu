@@ -6,6 +6,7 @@
 
 import sgdShaderCode from './shaders/sgd.wgsl?raw';
 import applyForcesShaderCode from './shaders/apply-forces.wgsl?raw';
+import descentShaderCode from './shaders/nn-descent.wgsl?raw';
 import knnShaderCode from './shaders/knn.wgsl?raw';
 import type { KnnKernel } from '../metric.js';
 
@@ -30,9 +31,8 @@ export async function getGPUDevice(): Promise<GPUDevice | null> {
   pendingDevice = (async () => {
     const adapter = await navigator.gpu.requestAdapter();
     if (!adapter) return null;
-    // The k-NN search binds the whole training matrix as one storage buffer:
-    // ask for the adapter's buffer limits instead of the 128 MiB / 256 MiB
-    // defaults.
+    // The graph and NN-descent data can exceed the default buffer limits.
+    // Exact k-NN also supports streaming over the device's limits.
     const device = await adapter.requestDevice({
       requiredLimits: {
         maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
@@ -86,19 +86,18 @@ export function getSgdPipelines(device: GPUDevice): Promise<SgdPipelines> {
   return entry;
 }
 
-const knnPipelineCache = new WeakMap<GPUDevice, Map<KnnKernel, Promise<GPUComputePipeline>>>();
+const knnPipelineCache = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePipeline>>>();
 
 /**
- * The exact k-NN compute pipeline for `device` and `kernel`, compiled once
- * per device and kernel like the SGD pipelines (and dropped on device loss
- * or compilation failure). Both kernels come from `knn.wgsl`; the Manhattan
- * one sets its `MANHATTAN` pipeline constant.
+ * Compile each combination of search algorithm and distance kernel once per
+ * device. The split variant handles a matrix spanning several GPU buffers.
  *
  * @internal
  */
 export function getKnnPipeline(
   device: GPUDevice,
-  kernel: KnnKernel = 'sqeuclidean'
+  kernel: KnnKernel = 'sqeuclidean',
+  variant: 'exact' | 'descent' | 'split' = 'exact'
 ): Promise<GPUComputePipeline> {
   let pipelines = knnPipelineCache.get(device);
   if (!pipelines) {
@@ -106,16 +105,20 @@ export function getKnnPipeline(
     knnPipelineCache.set(device, pipelines);
   }
   const cache = pipelines;
-  let entry = cache.get(kernel);
+  const key = variant + '-' + kernel;
+  let entry = cache.get(key);
   if (!entry) {
+    const constants: Record<string, number> = {};
+    if (kernel === 'manhattan') constants.MANHATTAN = 1;
+    if (variant === 'split') constants.SPLIT = 1;
     entry = createPipeline(
       device,
-      knnShaderCode,
-      kernel === 'manhattan' ? { MANHATTAN: 1 } : undefined
+      variant === 'exact' ? knnShaderCode : descentShaderCode,
+      constants
     );
-    cache.set(kernel, entry);
+    cache.set(key, entry);
     entry.catch(() => {
-      if (cache.get(kernel) === entry) cache.delete(kernel);
+      if (cache.get(key) === entry) cache.delete(key);
     });
   }
   return entry;

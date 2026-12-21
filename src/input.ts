@@ -15,6 +15,7 @@ const FLT_MAX = 3.4028234663852886e38;
 
 export interface NormalizedInput {
   rows: VectorRows;
+  flat?: Float32Array;
   n: number;
   dim: number;
 }
@@ -87,9 +88,24 @@ export function normalizeInput(
       }
     }
     const n = data.length / dim;
-    const views: Float32Array[] = new Array(n);
-    for (let i = 0; i < n; i++) views[i] = data.subarray(i * dim, (i + 1) * dim);
-    rows = views;
+    if (expectedDim !== undefined && dim !== expectedDim) {
+      throw new Error(
+        `${what}: points have ${dim} dimensions but the model was fitted on ${expectedDim}`
+      );
+    }
+    // The training and query paths consume the flat matrix directly.
+    return {
+      flat: data,
+      n,
+      dim,
+      get rows() {
+        if (!rows) {
+          rows = new Array<Float32Array>(n);
+          for (let i = 0; i < n; i++) rows[i] = data.subarray(i * dim, (i + 1) * dim);
+        }
+        return rows;
+      },
+    };
   } else {
     throw new Error(`${what}: expected number[][], Float32Array[] or { data: Float32Array, dim }`);
   }

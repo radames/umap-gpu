@@ -51,11 +51,12 @@ export function isAngular(metric: UMAPMetric): boolean {
  * @internal
  */
 export function kernelToDistance(raw: ArrayLike<number>, metric: UMAPMetric): Float32Array {
-  const out = new Float32Array(raw.length);
+  // GPU readback arrays are private to this search. Convert them in place.
+  const out = raw instanceof Float32Array ? raw : new Float32Array(raw.length);
   if (metric === 'euclidean') {
     for (let i = 0; i < out.length; i++) out[i] = Math.sqrt(raw[i]);
   } else if (metric === 'manhattan') {
-    for (let i = 0; i < out.length; i++) out[i] = raw[i];
+    if (out !== raw) out.set(raw);
   } else {
     // Unit rows: |x - y|² / 2 = 1 - cos.
     for (let i = 0; i < out.length; i++) out[i] = raw[i] / 2;

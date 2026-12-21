@@ -184,3 +184,33 @@ describe('metric quality', () => {
     expect(purity.euclidean).toBeLessThan(0.7);
   });
 });
+
+describe('angular disconnection distance', () => {
+  it.each(['cosine', 'correlation'] as const)(
+    '%s excludes exactly opposite vectors from fit and transform',
+    async (metric) => {
+      const model = new UMAP({
+        metric,
+        seed: 7,
+        init: 'random',
+        backend: 'cpu',
+        nNeighbors: 3,
+        nEpochs: 0,
+      });
+      const x = [1, -1];
+      const opposite = [-1, 1];
+      await model.fit([x, x, x, opposite]);
+      const graph = (model as unknown as { _graphStage: { graph: { cols: Uint32Array } } })
+        ._graphStage.graph;
+      expect(graph.cols).not.toContain(3);
+      const embedding = await model.fit_transform([x, x, x, x]);
+      const projected = await model.transform([opposite, x, opposite]);
+      for (let d = 0; d < 2; d++) {
+        const centre = (embedding[d] + embedding[d + 2] + embedding[d + 4] + embedding[d + 6]) / 4;
+        expect(projected[d]).toBeCloseTo(centre, 5);
+        expect(projected[2 + d]).toBe(embedding[d]);
+        expect(projected[4 + d]).toBeCloseTo(centre, 5);
+      }
+    }
+  );
+});

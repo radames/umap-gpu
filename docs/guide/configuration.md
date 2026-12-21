@@ -7,6 +7,7 @@ interface UMAPOptions {
   nComponents?: number;
   nNeighbors?: number;
   maxNeighbors?: number;
+  knnAlgorithm?: 'auto' | 'exact' | 'nn-descent';
   metric?: 'euclidean' | 'cosine' | 'correlation' | 'manhattan';
   nEpochs?: number;
   minDist?: number;
@@ -41,6 +42,15 @@ The size of the local neighborhood used when constructing the fuzzy topological 
 
 Typical range: `5` – `50`. Must be an integer `>= 2`. When the dataset has `n <= nNeighbors` points, `n - 1` is used instead.
 
+### `knnAlgorithm`
+
+- **Type** `'auto' | 'exact' | 'nn-descent'`
+- **Default** `'auto'`
+
+Selects the neighbor search for training. With `k = max(nNeighbors, maxNeighbors)`, automatic selection uses NN-descent when `k <= 64`, `n >= 8 × k²`, and there are at least 65,536 points on WebGPU or 4,096 on the CPU. The search stays exact for wider neighborhoods because expanding all two-hop paths grows quadratically in `k`. The GPU threshold is higher because its tiled exact search remains competitive at tens of thousands of points. These thresholds are heuristics.
+
+Use `'exact'` to compare all pairs, or `'nn-descent'` to use approximation earlier. A search for self alone or every row always uses the exact path. Read `model.activeKnnAlgorithm` after fitting to see the algorithm used. Changing `knnAlgorithm` invalidates the cached neighbors. `transform()` always uses exact search.
+
 ### `metric`
 
 - **Type**: `'euclidean' | 'cosine' | 'correlation' | 'manhattan'`
@@ -63,8 +73,7 @@ Euclidean distances.
 As in umap-learn, a zero vector (under correlation, a constant row) is at
 distance 0 from another one and 1 from every other row. Cosine and
 correlation are computed from float32 unit vectors, accurate to about
-`1e-7`. umap-learn also drops neighbors at distance 2 (exactly opposite
-vectors) under cosine and correlation; here they keep their weight.
+`1e-7`. As in umap-learn, the fuzzy graph excludes neighbors whose computed cosine or correlation distance reaches 2 (opposite vectors). Float32 rounding can affect this cutoff.
 
 All four metrics run on the GPU and the CPU, for `fit()` and `transform()`;
 `transform()` uses the metric the model was fitted with. Changing `metric`
@@ -117,11 +126,11 @@ the graph from the first `nNeighbors` columns of the cached neighbor lists
 instead of searching again. Raising `nNeighbors` above it triggers a new
 search. Must be an integer `>= 2`; values below `nNeighbors` are ignored.
 
-The search is exact and each point's neighbor list is sorted by distance (ties
+With exact search, each point's neighbor list is sorted by distance (ties
 by index), so the first `k` columns of a wider search are exactly a
 `k`-neighbor search: the graph and embedding are identical to a fit with
 `maxNeighbors` unset. A larger `maxNeighbors` costs little extra search time
-(the distances are computed either way) and `n × maxNeighbors` memory.
+(the distances are computed either way) and `n × maxNeighbors` memory. With NN-descent, a wider search can change the candidate pool, runtime and resulting graph.
 
 ### `init`
 
@@ -130,7 +139,7 @@ by index), so the first `k` columns of a wider search are exactly a
 
 How the embedding is initialised before SGD:
 
-- `'spectral'`: umap-learn's spectral layout of the graph.
+- `'spectral'` follows umap-learn's spectral layout. Above 1,024 connected components, component centers use a shuffled grid to avoid a dense matrix of pairwise affinities. Each component still uses its own layout.
 - `'random'`: uniform random positions (`uniform(-10, 10)`, as umap-learn).
 - A `Float32Array` of `n × nComponents` finite values (row-major): your own
   starting positions, e.g. a previous embedding of the same points.
@@ -168,78 +177,27 @@ the console also says where the k-NN ran. `transform()` searches its
 neighbors with the same rule (`m × n × dim` terms for `m` new points) and
 always optimizes on the CPU.
 
-The SGD's 512-point threshold is a heuristic, not a measured crossover for your
-hardware. Measured with `npm run bench:realtime` (and the same code in
-headless Chrome 159) on one Apple-silicon Mac, 16-dimensional clustered data,
-`nNeighbors = 15`:
-
-| Points | CPU, 5 epochs + readback | GPU, 5 epochs + readback | CPU, 500 epochs | GPU, 500 epochs |
-| -----: | -----------------------: | -----------------------: | --------------: | --------------: |
-|    100 |                   1.0 ms |                   1.0 ms |          107 ms |           57 ms |
-|    250 |                   2.9 ms |                   0.9 ms |          283 ms |           57 ms |
-|    500 |                   5.8 ms |                   0.9 ms |          604 ms |           60 ms |
-|  1,000 |                  11.9 ms |                   1.0 ms |        1,179 ms |           64 ms |
-|  2,000 |                  23.9 ms |                   1.2 ms |        2,394 ms |           81 ms |
-|  4,000 |                  49.0 ms |                   1.6 ms |        5,004 ms |          122 ms |
-
-(Chrome numbers; Node with the `webgpu` package was within about 10%.
-Starting a GPU run with the pipelines already compiled took under 8 ms, and
-the first device request plus shader compilation 5–7 ms.)
-
-On that machine the GPU is level at 100 points and ahead from 250. The
-threshold is set higher because GPUs with a slower readback (discrete cards,
-other browsers and drivers) were not measured, and because below a few
-hundred points the CPU costs only a few milliseconds per frame. Note that the
-CPU optimizer runs on the main thread: at a few thousand points a CPU frame
-no longer fits in a 60 fps budget. Set `backend` explicitly when you know your
-target hardware.
+The 512-point threshold is a heuristic. GPU setup and readback costs vary by browser and device. Set `backend` explicitly to choose a backend for your hardware.
 
 ## Nearest neighbors
 
-The k-NN search is exact (brute force under [`metric`](#metric)): every pair
-of points is compared, so there is no index to tune and no approximation. umap-learn is
-exact below 4,096 points and uses approximate NN-descent above, so on larger
-datasets this graph can differ slightly from (and is at least as accurate as)
-umap-learn's. Data is processed as float32. The GPU accumulates squared
-distances in float32 and the CPU in float64, so the two can order two
-nearly equidistant neighbors differently.
+### Approximate training search
 
-The cost is `O(n² · dim)`. Time for the search alone, `nNeighbors = 50`,
-clustered data, median of warm runs, on an Apple M1 Pro (16 GB, macOS) that
-was also running other work (so treat these as rough). WebKit is Playwright's
-build of Safari's engine; `—` was not measured.
+[umap-learn](https://github.com/lmcinnes/umap/blob/master/umap/umap_.py) uses approximate nearest neighbors from 4,096 points in its compatibility pipeline. The browser implementation uses a variant of NN-descent. Five randomized kd-trees seed each point's list. Each round checks new two-hop paths in the previous graph. CPU and WebGPU share the same partitions for a given seed. Both return actual distances to the selected neighbors, with self first. This differs from PyNNDescent's candidate generation and can miss true neighbors, especially in high dimensions.
 
-| Points × dim | Chrome 159 GPU | Chrome CPU | Firefox 162 GPU | Firefox CPU | WebKit GPU | WebKit CPU |
-| -----------: | -------------: | ---------: | --------------: | ----------: | ---------: | ---------: |
-|     500 × 32 |           8 ms |      15 ms |          100 ms |       15 ms |       6 ms |       9 ms |
-|   1,000 × 32 |          12 ms |      50 ms |          100 ms |       43 ms |       8 ms |      25 ms |
-|   2,000 × 32 |          18 ms |     157 ms |          151 ms |      283 ms |      15 ms |      82 ms |
-|   5,000 × 32 |          38 ms |      1.6 s |          107 ms |       1.5 s |      31 ms |     458 ms |
-|  10,000 × 32 |         110 ms |      5.9 s |          108 ms |       5.2 s |      67 ms |      1.6 s |
-|    500 × 384 |          55 ms |     124 ms |          100 ms |      113 ms |      11 ms |      30 ms |
-|  2,000 × 384 |          55 ms |      2.2 s |          109 ms |       1.8 s |      35 ms |     486 ms |
-|  5,000 × 384 |         172 ms |     13.4 s |          219 ms |      11.4 s |     112 ms |      3.0 s |
-| 10,000 × 384 |         480 ms |     46.9 s |               — |           — |          — |          — |
+For `w = max(36, k)` and fixed feature count, working memory grows linearly with the number of points. GPU search stores three arrays of `n × w` four-byte entries and 40 bytes of partition data per point, plus input and readback buffers. The padded matrix can span four storage buffers. Each candidate array still has to fit one binding. A large batch may also exhaust available memory before reaching a binding limit.
 
-Firefox pays about 100 ms per GPU readback, which sets its floor; the
-`'auto'` threshold is near where that floor meets the CPU time. Below it,
-Chrome and WebKit would save only tens of milliseconds on the GPU, less than
-the first device request and shader compilation (up to about 140 ms on the
-first call). Time `examples/realtime/knn-bench.html` (`npm run dev`) on your
-own hardware.
+### Exact search
 
-The metric does not change these times. On the same machine, at 2,000 × 32
-and 10,000 × 32, cosine, correlation and Manhattan searches were within 6% of
-Euclidean on both backends in Chrome 159, Firefox 162 and WebKit (for example
-Chrome GPU 17 / 74 ms, Chrome CPU 96–103 ms / 2.3–2.4 s for every metric).
+Every pair is compared. WebGPU accumulates distances in float32 and the CPU in float64, so nearly equidistant neighbors may swap order. The GPU streams the training data and neighbor lists in batches. Each input buffer normally holds at most 64 MiB and each output or readback buffer at most 16 MiB. A single wider row must fit the device's storage limit. These caps apply to individual GPU buffers and exclude host memory.
 
-The CPU search is practical up to a few thousand points at hundreds of
-dimensions, or around ten thousand at tens of dimensions; it runs on the main
-thread but yields every 50 ms. Beyond that, use WebGPU. The GPU search needs
-the training data (`n × dim` float32, rounded up to a multiple of 16 values
-per row; cosine and correlation add one column when a row has zero norm) and the neighbor lists (`n × maxNeighbors`, 8 bytes each) to fit
-within the device's storage-buffer limit (often 128 MiB to 4 GiB); otherwise
-`'auto'` falls back to the CPU and `'gpu'` rejects with the sizes involved.
+The cost is `O(n² · dim)`.
+
+### Running large fits
+
+Prefer a flat `Float32Array` and leave `maxNeighbors` unset unless you plan to reuse a wider search. The fitted model keeps a copy of the training data, neighbor lists and fuzzy graph for updates. Call `dispose()` to retain just the embedding. Graph construction and spectral initialization run synchronously on the host. Use a Web Worker for large interactive workloads. Random initialization avoids the eigensolver at the cost of different starting positions.
+
+If allocation fails or a row exceeds device limits, `backend: 'auto'` falls back to CPU and `'gpu'` rejects.
 Values whose squared (or, for `'manhattan'`, absolute) distances would
 overflow float32 are handled the same way; cosine and correlation search unit
 vectors, which cannot overflow.
@@ -290,7 +248,7 @@ on them: layout options (`minDist`, `spread`, `learningRate`,
 `repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`,
 `backend`, `init`) re-run the layout; `nNeighbors` (up to `maxNeighbors`),
 `localConnectivity` and `setOpMixRatio` also rebuild the fuzzy graph from the
-cached k-NN; a larger `nNeighbors` or a different `metric` searches again. See
+cached k-NN; a larger `nNeighbors`, a different `metric` or a different `knnAlgorithm` searches again. Changing `seed` also invalidates approximate neighbors. See
 [`setParams()`](/guide/api#setparams-opts).
 
 ## Example: Full Configuration

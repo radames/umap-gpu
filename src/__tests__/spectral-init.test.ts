@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { spectralInit } from '../spectral-init';
+import { spectralInit, spectralLayout } from '../spectral-init';
 import { computeFuzzySimplicialSet } from '../fuzzy-set';
 import type { FuzzyGraph } from '../fuzzy-set';
 import { makeRng } from '../rng';
@@ -61,6 +61,31 @@ describe('spectralInit', () => {
     const a = spectralInit(graph, n, 2, makeRng(42));
     const b = spectralInit(graph, n, 2, makeRng(42));
     expect(Array.from(a)).toEqual(Array.from(b));
+  });
+
+  it.each([1, 3])('solves a cycle with a partial final block in %i dimensions', (dim) => {
+    // 5 or 7 trial vectors exercise both sizes of partial blocks after the
+    // three-vector sparse products. A cycle has known eigenvalues, each
+    // non-trivial low frequency contributing a sine and cosine pair.
+    const n = 240;
+    const rows = Uint32Array.from({ length: n * 2 }, (_, e) => e >> 1);
+    const cols = rows.map((i, e) => (i + n + (e % 2 ? 1 : -1)) % n);
+    const vals = new Float32Array(rows.length).fill(1);
+    const g = { rows, cols, vals, nVertices: n };
+    const v = spectralLayout(g, n, dim, makeRng(2), null);
+    for (let d = 0; d < dim; d++) {
+      const lambda = Math.cos((2 * Math.PI * (1 + Math.floor(d / 2))) / n);
+      let residual = 0;
+      let norm = 0;
+      for (let i = 0; i < n; i++) {
+        const x = v[i * dim + d];
+        const y = (v[cols[2 * i] * dim + d] + v[cols[2 * i + 1] * dim + d]) / 2;
+        residual += (y - lambda * x) ** 2;
+        norm += x * x;
+      }
+      expect(norm).toBeCloseTo(1, 8);
+      expect(Math.sqrt(residual)).toBeLessThan(2e-4);
+    }
   });
 
   it('depends on the seed only through the random start and jitter', () => {
@@ -166,6 +191,47 @@ describe('spectralInit', () => {
     const emb = spectralInit(empty, 6, 2, makeRng(5));
     expect(emb.length).toBe(6 * 2);
     for (const v of emb) expect(Number.isFinite(v)).toBe(true);
+  });
+
+  it('accepts flat inputs and interleaved components, including unsorted edge rows', () => {
+    const count = 6;
+    const size = 5;
+    const n = count * size;
+    // Each component is a 5-cycle. Adjacent vertex ids belong to different
+    // components, so a subgraph must translate both endpoints to local ids.
+    const rows = Uint32Array.from({ length: 2 * n }, (_, e) => e >> 1);
+    const cols = rows.map((r, e) => (r + n + (e % 2 ? count : -count)) % n);
+    const vals = new Float32Array(rows.length).fill(1);
+    const points = Array.from({ length: n }, (_, i) =>
+      Float32Array.of(Math.sin(i), 0.1 * i, Math.cos(i))
+    );
+    const data = Float32Array.from(points.flatMap((row) => Array.from(row)));
+    const graph = { rows, cols, vals, nVertices: n };
+    const expected = spectralInit(graph, n, 2, makeRng(8), points, 'cosine');
+    const reversed = {
+      rows: rows.slice().reverse(),
+      cols: cols.slice().reverse(),
+      vals,
+      nVertices: n,
+    };
+    const actual = spectralInit(reversed, n, 2, makeRng(8), { data, dim: 3 }, 'cosine');
+    expect(actual).toEqual(expected);
+    expect(actual.every(Number.isFinite)).toBe(true);
+  });
+
+  it('places thousands of isolated points deterministically without dense component affinities', () => {
+    const n = 8192;
+    const graph = {
+      rows: new Uint32Array(),
+      cols: new Uint32Array(),
+      vals: new Float32Array(),
+      nVertices: n,
+    };
+    const flat = { data: new Float32Array(n), dim: 1 };
+    const result = spectralInit(graph, n, 2, makeRng(21), flat);
+    expect(result.length).toBe(n * 2);
+    expect(result.every((x) => Number.isFinite(x) && x >= 0 && x <= 10)).toBe(true);
+    expect(result).toEqual(spectralInit(graph, n, 2, makeRng(21), flat));
   });
 
   it('returns finite output for a two-point graph', () => {

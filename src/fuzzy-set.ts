@@ -13,6 +13,8 @@
  * sigmas, rhos and weights agree with umap-learn to float32 precision.
  */
 
+import type { KnnLists } from './knn.js';
+
 export interface FuzzyGraph {
   rows: Uint32Array; // source node indices
   cols: Uint32Array; // target node indices
@@ -26,6 +28,64 @@ const MIN_K_DIST_SCALE = 1e-3;
 const FLOAT32_MAX = 3.4028234663852886e38;
 
 const f32 = Math.fround;
+
+// Keep the k-NN matrix flat on the fit/transform path. Its leading k columns
+// may be narrower than the stride when maxNeighbors > nNeighbors. The nested
+// form is also supported for direct comparisons with umap-learn fixtures.
+type Matrix =
+  | ArrayLike<number>[]
+  | {
+      data: Int32Array | Float32Array;
+      length: number;
+      width: number;
+      stride: number;
+    };
+
+function rowAt(matrix: Matrix, i: number): ArrayLike<number> {
+  if (Array.isArray(matrix)) return matrix[i];
+  const start = i * matrix.stride;
+  return matrix.data.subarray(start, start + matrix.width);
+}
+
+function entryCount(matrix: Matrix): number {
+  if (!Array.isArray(matrix)) return matrix.length * matrix.width;
+  let count = 0;
+  for (const row of matrix) count += row.length;
+  return count;
+}
+
+/** Build a graph directly from flat k-NN results without retaining per-point views.
+ * @internal
+ */
+export function computeFuzzyGraphFromKnn(
+  lists: KnnLists,
+  k: number,
+  {
+    localConnectivity,
+    setOpMixRatio,
+    disconnectionDistance,
+    bipartite,
+  }: {
+    localConnectivity: number;
+    setOpMixRatio?: number;
+    disconnectionDistance?: number;
+    bipartite?: boolean;
+  }
+): FuzzyGraph {
+  const shape = { length: lists.nRows, width: k, stride: lists.k };
+  const indices = { ...shape, data: lists.indices };
+  const distances = { ...shape, data: lists.distances };
+  return bipartite
+    ? computeTransformFuzzyWeights(indices, distances, k, localConnectivity, disconnectionDistance)
+    : computeFuzzySimplicialSet(
+        indices,
+        distances,
+        k,
+        setOpMixRatio,
+        localConnectivity,
+        disconnectionDistance
+      );
+}
 
 /**
  * Build the symmetric fuzzy graph of the training data.
@@ -41,18 +101,33 @@ const f32 = Math.fround;
  * @param nNeighbors   - The neighbor count (sets the target `log2(nNeighbors)`).
  * @param setOpMixRatio - 1 = fuzzy union (default), 0 = fuzzy intersection.
  * @param localConnectivity - Number of nearest neighbors assumed fully connected.
+ * @param disconnectionDistance - Omit neighbors at or beyond this distance.
  */
 export function computeFuzzySimplicialSet(
-  knnIndices: ArrayLike<number>[],
-  knnDistances: ArrayLike<number>[],
+  knnIndices: Matrix,
+  knnDistances: Matrix,
   nNeighbors: number,
   setOpMixRatio = 1.0,
-  localConnectivity = 1.0
+  localConnectivity = 1.0,
+  disconnectionDistance = Infinity
 ): FuzzyGraph {
   const n = knnIndices.length;
-  const { sigmas, rhos } = smoothKnnDist(knnDistances, nNeighbors, localConnectivity);
-  const directed = computeMembershipStrengths(knnIndices, knnDistances, sigmas, rhos, false);
-  const combined = fuzzySetOperation(directed, n, setOpMixRatio);
+  const { sigmas, rhos } = smoothKnnDist(
+    knnDistances,
+    nNeighbors,
+    localConnectivity,
+    64,
+    1,
+    disconnectionDistance
+  );
+  const transpose = transposedMemberships(
+    knnIndices,
+    knnDistances,
+    sigmas,
+    rhos,
+    disconnectionDistance
+  );
+  const combined = fuzzySetOperation(transpose, n, setOpMixRatio);
   return { ...combined, nVertices: n };
 }
 
@@ -69,21 +144,34 @@ export function computeFuzzySimplicialSet(
  * @param knnDistances - For each new point, the distances to those neighbors
  * @param nNeighbors   - Number of neighbors used
  * @param localConnectivity - The model's localConnectivity (1 is subtracted here)
+ * @param disconnectionDistance - Omit neighbors at or beyond this distance.
  * @returns FuzzyGraph where rows are new-point indices, cols are training-point indices
  */
 export function computeTransformFuzzyWeights(
-  knnIndices: ArrayLike<number>[],
-  knnDistances: ArrayLike<number>[],
+  knnIndices: Matrix,
+  knnDistances: Matrix,
   nNeighbors: number,
-  localConnectivity = 1.0
+  localConnectivity = 1.0,
+  disconnectionDistance = Infinity
 ): FuzzyGraph {
   const { sigmas, rhos } = smoothKnnDist(
     knnDistances,
     nNeighbors,
-    Math.max(0, localConnectivity - 1)
+    Math.max(0, localConnectivity - 1),
+    64,
+    1,
+    disconnectionDistance
   );
-  const g = computeMembershipStrengths(knnIndices, knnDistances, sigmas, rhos, true);
-  return { ...dropZeros(g), nVertices: knnIndices.length };
+  const g = computeMembershipStrengths(
+    knnIndices,
+    knnDistances,
+    sigmas,
+    rhos,
+    true,
+    disconnectionDistance,
+    true
+  );
+  return { ...g, nVertices: knnIndices.length };
 }
 
 /**
@@ -99,72 +187,64 @@ export function computeTransformFuzzyWeights(
  * @internal Exposed for tests and the parity fixtures.
  */
 export function smoothKnnDist(
-  knnDistances: ArrayLike<number>[],
+  knnDistances: Matrix,
   k: number,
   localConnectivity = 1.0,
   nIter = 64,
-  bandwidth = 1.0
+  bandwidth = 1.0,
+  disconnectionDistance = Infinity
 ): { sigmas: Float32Array; rhos: Float32Array } {
   const n = knnDistances.length;
   const sigmas = new Float32Array(n);
   const rhos = new Float32Array(n);
   const target = Math.log2(k) * bandwidth;
 
-  // Global mean of the finite distances, used for the floor when rho == 0.
+  // Reuse one scratch row throughout bisection. Apply the cutoff as if the
+  // distance were Infinity, without changing neighbors cached by the model.
+  const index = Math.floor(localConnectivity);
+  const interpolation = localConnectivity - index;
+  let scratch = new Float32Array(k);
   let globalSum = 0;
   let globalCount = 0;
   for (let i = 0; i < n; i++) {
-    const row = knnDistances[i];
-    for (let j = 0; j < row.length; j++) {
-      const d = f32(row[j]);
-      if (Number.isFinite(d)) {
-        globalSum += d;
-        globalCount++;
-      }
-    }
-  }
-  const meanDistances = globalCount > 0 ? globalSum / globalCount : 0;
-
-  const nonZero: number[] = [];
-  for (let i = 0; i < n; i++) {
-    const row = knnDistances[i];
+    const row = rowAt(knnDistances, i);
     const width = row.length;
-
-    nonZero.length = 0;
+    if (scratch.length < width) scratch = new Float32Array(width);
+    let nonZero = 0;
     let rowSum = 0;
     let rowCount = 0;
+    let rho = 0;
+    let largest = 0;
     for (let j = 0; j < width; j++) {
       const d = f32(row[j]);
-      if (!Number.isFinite(d)) continue;
+      if (d >= disconnectionDistance || !Number.isFinite(d)) {
+        scratch[j] = Infinity;
+        continue;
+      }
+      scratch[j] = d;
       rowSum += d;
       rowCount++;
-      if (d > 0) nonZero.push(d);
-    }
-
-    let rho = 0;
-    if (nonZero.length >= localConnectivity) {
-      const index = Math.floor(localConnectivity);
-      const interpolation = localConnectivity - index;
-      if (index > 0) {
-        rho = nonZero[index - 1];
-        if (interpolation > SMOOTH_K_TOLERANCE) {
-          rho = f32(rho + interpolation * f32(nonZero[index] - nonZero[index - 1]));
+      globalSum += d;
+      globalCount++;
+      if (d > 0) {
+        nonZero++;
+        largest = Math.max(largest, d);
+        if (nonZero === index) rho = d;
+        if (nonZero === index + 1 && (index === 0 || interpolation > SMOOTH_K_TOLERANCE)) {
+          rho = f32(rho + interpolation * f32(d - rho));
         }
-      } else if (localConnectivity > 0) {
-        rho = f32(interpolation * nonZero[0]);
       }
-    } else if (nonZero.length > 0) {
-      rho = Math.max(...nonZero);
     }
+    if (nonZero < localConnectivity) rho = largest;
     rhos[i] = rho;
-
+    for (let j = 1; j < width; j++) scratch[j] -= rho;
     let lo = 0;
     let hi = FLOAT32_MAX;
     let mid = 1;
     for (let it = 0; it < nIter; it++) {
       let psum = 0;
       for (let j = 1; j < width; j++) {
-        const d = f32(f32(row[j]) - rho);
+        const d = scratch[j];
         psum = d > 0 ? f32(psum + f32(Math.exp(-f32(d / mid)))) : f32(psum + 1);
       }
       if (Math.abs(psum - target) < SMOOTH_K_TOLERANCE) break;
@@ -177,11 +257,12 @@ export function smoothKnnDist(
       }
     }
 
-    let sigma = mid;
-    const floor =
-      MIN_K_DIST_SCALE * (rho > 0 ? (rowCount > 0 ? rowSum / rowCount : 0) : meanDistances);
-    if (sigma < floor) sigma = floor;
-    sigmas[i] = sigma;
+    sigmas[i] = rho > 0 ? Math.max(mid, MIN_K_DIST_SCALE * (rowSum / rowCount)) : mid;
+  }
+  // The rho == 0 floor needs a global mean. Postponing it saves a pass over k-NN.
+  const floor = globalCount > 0 ? MIN_K_DIST_SCALE * (globalSum / globalCount) : 0;
+  for (let i = 0; i < n; i++) {
+    if (rhos[i] === 0 && sigmas[i] < floor) sigmas[i] = floor;
   }
   return { sigmas, rhos };
 }
@@ -195,34 +276,30 @@ export function smoothKnnDist(
  * @internal Exposed for tests and the parity fixtures.
  */
 export function computeMembershipStrengths(
-  knnIndices: ArrayLike<number>[],
-  knnDistances: ArrayLike<number>[],
+  knnIndices: Matrix,
+  knnDistances: Matrix,
   sigmas: Float32Array,
   rhos: Float32Array,
-  bipartite: boolean
+  bipartite: boolean,
+  disconnectionDistance = Infinity,
+  dropZeros = false
 ): { rows: Uint32Array; cols: Uint32Array; vals: Float32Array } {
-  let total = 0;
-  for (const row of knnIndices) total += row.length;
+  const total = entryCount(knnIndices);
   const rows = new Uint32Array(total);
   const cols = new Uint32Array(total);
   const vals = new Float32Array(total);
 
   let e = 0;
   for (let i = 0; i < knnIndices.length; i++) {
-    const idx = knnIndices[i];
-    const dist = knnDistances[i];
+    const idx = rowAt(knnIndices, i);
+    const dist = rowAt(knnDistances, i);
     const rho = rhos[i];
     const sigma = sigmas[i];
     for (let j = 0; j < idx.length; j++) {
       const c = idx[j];
-      if (c < 0) continue;
-      let val: number;
-      if (!bipartite && c === i) {
-        val = 0;
-      } else {
-        const d = f32(f32(dist[j]) - rho);
-        val = d <= 0 || sigma === 0 ? 1 : f32(Math.exp(-f32(d / sigma)));
-      }
+      if (c < 0 || f32(dist[j]) >= disconnectionDistance) continue;
+      const val = !bipartite && c === i ? 0 : membership(dist[j], rho, sigma);
+      if (dropZeros && val === 0) continue;
       rows[e] = i;
       cols[e] = c;
       vals[e] = val;
@@ -232,26 +309,9 @@ export function computeMembershipStrengths(
   return { rows: rows.subarray(0, e), cols: cols.subarray(0, e), vals: vals.subarray(0, e) };
 }
 
-/** Remove zero-weight entries, keeping order. */
-function dropZeros(g: { rows: Uint32Array; cols: Uint32Array; vals: Float32Array }): {
-  rows: Uint32Array;
-  cols: Uint32Array;
-  vals: Float32Array;
-} {
-  let m = 0;
-  for (let e = 0; e < g.vals.length; e++) if (g.vals[e] !== 0) m++;
-  const rows = new Uint32Array(m);
-  const cols = new Uint32Array(m);
-  const vals = new Float32Array(m);
-  let o = 0;
-  for (let e = 0; e < g.vals.length; e++) {
-    if (g.vals[e] === 0) continue;
-    rows[o] = g.rows[e];
-    cols[o] = g.cols[e];
-    vals[o] = g.vals[e];
-    o++;
-  }
-  return { rows, cols, vals };
+function membership(distance: number, rho: number, sigma: number): number {
+  const d = f32(f32(distance) - rho);
+  return d <= 0 || sigma === 0 ? 1 : f32(Math.exp(-f32(d / sigma)));
 }
 
 /**
@@ -264,17 +324,28 @@ function dropZeros(g: { rows: Uint32Array; cols: Uint32Array; vals: Float32Array
  * Output is sorted by (row, col) with zeros removed.
  */
 function fuzzySetOperation(
-  directed: { rows: Uint32Array; cols: Uint32Array; vals: Float32Array },
+  T: Csr,
   n: number,
   mixRatio: number
 ): { rows: Uint32Array; cols: Uint32Array; vals: Float32Array } {
-  const P = toCsr(dropZeros(directed), n);
-  const T = transposeCsr(P, n);
+  const P = transposeCsr(T, n);
 
-  const outRows: number[] = [];
-  const outCols: number[] = [];
-  const outVals: number[] = [];
+  // Count, then fill, so the cached graph keeps exactly its live edges.
+  // Growing JS arrays for rows, columns and weights before making typed
+  // copies can exhaust the heap even when the graph itself fits comfortably.
+  const count = mergeRows(P, T, mixRatio);
+  const result = {
+    rows: new Uint32Array(count),
+    cols: new Uint32Array(count),
+    vals: new Float32Array(count),
+  };
+  mergeRows(P, T, mixRatio, result);
+  return result;
+}
 
+function mergeRows(P: Csr, T: Csr, mixRatio: number, out?: Omit<FuzzyGraph, 'nVertices'>): number {
+  const n = P.indptr.length - 1;
+  let count = 0;
   for (let i = 0; i < n; i++) {
     let a = P.indptr[i];
     const aEnd = P.indptr[i + 1];
@@ -308,18 +379,16 @@ function fuzzySetOperation(
         val = f32(f32(mixRatio * union) + f32((1 - mixRatio) * prod));
       }
       if (val !== 0) {
-        outRows.push(i);
-        outCols.push(c);
-        outVals.push(val);
+        if (out) {
+          out.rows[count] = i;
+          out.cols[count] = c;
+          out.vals[count] = val;
+        }
+        count++;
       }
     }
   }
-
-  return {
-    rows: new Uint32Array(outRows),
-    cols: new Uint32Array(outCols),
-    vals: new Float32Array(outVals),
-  };
+  return count;
 }
 
 interface Csr {
@@ -328,34 +397,62 @@ interface Csr {
   data: Float32Array;
 }
 
-/** COO → CSR with sorted column indices and duplicates summed (float32). */
-function toCsr(coo: { rows: Uint32Array; cols: Uint32Array; vals: Float32Array }, n: number): Csr {
-  const m = coo.rows.length;
-  const counts = new Uint32Array(n + 1);
-  for (let e = 0; e < m; e++) counts[coo.rows[e] + 1]++;
-  for (let i = 0; i < n; i++) counts[i + 1] += counts[i];
-  const order = new Uint32Array(m);
-  const fill = counts.slice(0, n);
-  for (let e = 0; e < m; e++) order[fill[coo.rows[e]]++] = e;
-
+/**
+ * Form the transpose of the membership matrix directly. Counting by
+ * destination and scattering in source order produces sorted rows in
+ * linear time, even for large k. The final set operation is symmetric.
+ */
+function transposedMemberships(
+  knnIndices: Matrix,
+  knnDistances: Matrix,
+  sigmas: Float32Array,
+  rhos: Float32Array,
+  disconnectionDistance: number
+): Csr {
+  const n = knnIndices.length;
   const indptr = new Uint32Array(n + 1);
-  const indices: number[] = [];
-  const data: number[] = [];
   for (let i = 0; i < n; i++) {
-    const seg = Array.from(order.subarray(counts[i], counts[i + 1]));
-    seg.sort((x, y) => coo.cols[x] - coo.cols[y]);
-    for (const e of seg) {
-      const c = coo.cols[e];
-      if (indices.length > indptr[i] && indices[indices.length - 1] === c) {
-        data[data.length - 1] = f32(data[data.length - 1] + coo.vals[e]);
+    const idx = rowAt(knnIndices, i);
+    for (let j = 0; j < idx.length; j++) {
+      const c = idx[j];
+      if (c >= 0 && c !== i) indptr[c + 1]++;
+    }
+  }
+  for (let i = 0; i < n; i++) indptr[i + 1] += indptr[i];
+  const indices = new Uint32Array(indptr[n]);
+  const data = new Float32Array(indptr[n]);
+  // Use indptr as write cursors. Each row start advances to its end.
+  for (let i = 0; i < n; i++) {
+    const idx = rowAt(knnIndices, i);
+    const dist = rowAt(knnDistances, i);
+    for (let j = 0; j < idx.length; j++) {
+      const c = idx[j];
+      if (c < 0 || c === i) continue;
+      const pos = indptr[c]++;
+      indices[pos] = i;
+      if (f32(dist[j]) < disconnectionDistance) data[pos] = membership(dist[j], rhos[i], sigmas[i]);
+    }
+  }
+
+  // Restore row starts while dropping zeros and summing duplicates in place.
+  let size = 0;
+  let e = 0;
+  for (let i = 0; i < n; i++) {
+    const end = indptr[i];
+    const start = size;
+    indptr[i] = start;
+    for (; e < end; e++) {
+      if (data[e] === 0) continue;
+      if (size > start && indices[size - 1] === indices[e]) {
+        data[size - 1] += data[e];
       } else {
-        indices.push(c);
-        data.push(coo.vals[e]);
+        indices[size] = indices[e];
+        data[size++] = data[e];
       }
     }
-    indptr[i + 1] = indices.length;
   }
-  return { indptr, indices: new Uint32Array(indices), data: new Float32Array(data) };
+  indptr[n] = size;
+  return { indptr, indices: indices.subarray(0, size), data: data.subarray(0, size) };
 }
 
 /** Transpose of a square CSR matrix; rows of the result stay column-sorted. */
@@ -364,15 +461,17 @@ function transposeCsr(A: Csr, n: number): Csr {
   const indptr = new Uint32Array(n + 1);
   for (let e = 0; e < nnz; e++) indptr[A.indices[e] + 1]++;
   for (let i = 0; i < n; i++) indptr[i + 1] += indptr[i];
-  const fill = indptr.slice(0, n);
   const indices = new Uint32Array(nnz);
   const data = new Float32Array(nnz);
   for (let r = 0; r < n; r++) {
     for (let e = A.indptr[r]; e < A.indptr[r + 1]; e++) {
-      const dst = fill[A.indices[e]]++;
+      const dst = indptr[A.indices[e]]++;
       indices[dst] = r;
       data[dst] = A.data[e];
     }
   }
+  // The write cursors are now row ends. Shift them back into row starts.
+  indptr.copyWithin(1, 0, n);
+  indptr[0] = 0;
   return { indptr, indices, data };
 }

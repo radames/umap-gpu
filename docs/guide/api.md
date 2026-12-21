@@ -42,8 +42,7 @@ const embedding = await fit(vectors, { nNeighbors: 15, minDist: 0.1 }, (epoch, t
 
 **Pipeline**
 
-1. Exact k-nearest neighbor search (brute force, `O(n² · dim)`; WebGPU, with
-   CPU fallback; see [Nearest neighbors](/guide/configuration#nearest-neighbors))
+1. [Exact or approximate neighbor search](/guide/configuration#nearest-neighbors) on WebGPU or the CPU
 2. Fuzzy simplicial set construction (graph weights)
 3. Spectral initialization
 4. SGD optimization (WebGPU-accelerated, with CPU fallback)
@@ -121,6 +120,14 @@ The backend running the current layout (the SGD): what `backend: 'auto'`
 resolved to, or `'cpu'` after a GPU failure under `'auto'`. `null` before any
 run. The k-NN search resolves `'auto'` separately, by its own size threshold
 (see [`backend`](/guide/configuration#backend)).
+
+#### `activeKnnAlgorithm`
+
+```ts
+readonly activeKnnAlgorithm: 'exact' | 'nn-descent' | null
+```
+
+The search used for the cached training neighbors. Returns `null` before fitting and after `dispose()`. The algorithm can be selected with [`knnAlgorithm`](/guide/configuration#knnalgorithm).
 
 ### Methods
 
@@ -203,21 +210,21 @@ const embedding = await umap.fit_transform(allVectors);
 #### `setParams(opts)`
 
 Change options on a fitted (or initialized) model. Nothing is recomputed
-right away: the next `step()`, `initializeFit()` or `transform()` rebuilds
+right away: the next `step()` or `initializeFit()` rebuilds
 only the stages that depend on what changed.
 
 ```ts
 setParams(opts: UMAPOptions): this
 ```
 
-| Changed option                                                                                                              | Recomputed                                            |
-| --------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `minDist`, `spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`, `backend`, `init` | layout only                                           |
-| `localConnectivity`, `setOpMixRatio`, `nNeighbors` up to the neighbor count already searched                                | fuzzy graph + layout                                  |
-| `nNeighbors` above the count already searched (see [`maxNeighbors`](/guide/configuration#maxneighbors))                     | k-NN + graph + layout                                 |
-| `metric`                                                                                                                    | k-NN + graph + layout                                 |
-| `seed`                                                                                                                      | nothing: the random stream restarts from the new seed |
-| `debug`                                                                                                                     | nothing                                               |
+| Changed option                                                                                                              | Recomputed                                                       |
+| --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `minDist`, `spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`, `backend`, `init` | layout only                                                      |
+| `localConnectivity`, `setOpMixRatio`, `nNeighbors` up to the neighbor count already searched                                | fuzzy graph + layout                                             |
+| `nNeighbors` above the count already searched (see [`maxNeighbors`](/guide/configuration#maxneighbors))                     | k-NN + graph + layout                                            |
+| `metric`, `knnAlgorithm`                                                                                                    | k-NN + graph + layout                                            |
+| `seed`                                                                                                                      | restart RNG, rebuild approximate neighbors and downstream stages |
+| `debug`                                                                                                                     | nothing                                                          |
 
 The new layout run starts from the current embedding (a warm start), so
 points move from where they are instead of jumping to a new initialisation.
@@ -321,8 +328,7 @@ interface FitOptions {
 ```
 
 - **Progress**: on the CPU the callback runs after every epoch; on the GPU
-  after every 10 epochs (each call waits for the GPU once). `epoch` is the
-  zero-based index of the last completed epoch.
+  after each batch of up to 10 epochs. `epoch` is the zero-based index of the last epoch processed on the CPU or submitted to the GPU.
 - **Stopping early**: if the callback returns `false`, the optimization stops
   after that epoch and the fit **resolves** with the partial embedding, which
   becomes the model (`isFinished` is `true`; `epoch` tells how far it got).
@@ -331,7 +337,7 @@ interface FitOptions {
   epoch (CPU) or 10-epoch chunk (GPU), releases its GPU buffers, and leaves
   the previous model exactly as it was. An already-aborted signal rejects
   before any work. The k-NN search checks the signal about every 50 ms on
-  the CPU, and once the GPU search returns.
+  the CPU and at WebGPU queue waits and readbacks.
 
 On the CPU, `fit()` yields to the event loop about every 16 ms during the
 optimization and every 50 ms during the k-NN search, so a page stays
@@ -438,6 +444,8 @@ interface UMAPOptions {
   maxNeighbors?: number;
   /** Distance between input points: 'euclidean', 'cosine', 'correlation' or 'manhattan' (default: 'euclidean') */
   metric?: UMAPMetric;
+  /** Training search algorithm (default auto) */
+  knnAlgorithm?: 'auto' | 'exact' | 'nn-descent';
   /** Number of optimization epochs (default: auto — 500 for <= 10k points, 200 otherwise) */
   nEpochs?: number;
   /** Minimum distance in the embedding (default: 0.1) */

@@ -13,6 +13,7 @@ vi.mock('../gpu/knn', async (importOriginal) => {
 });
 
 import { gpuKnn, packRows } from '../gpu/knn';
+import { runGpuBatches } from '../gpu/batches';
 import { cpuKnn } from '../fallback/cpu-knn';
 import { computeKnn, AUTO_GPU_KNN_MIN_WORK, knnWork, resolveKnnBackend } from '../knn';
 import { getGPUDevice, getKnnPipeline } from '../gpu/device';
@@ -40,6 +41,37 @@ function integerMatrix(n: number, dim: number, seed: number): Float32Array {
   for (let i = 0; i < out.length; i++) out[i] = Math.floor(rng() * 4);
   return out;
 }
+
+describe('scoped GPU submissions', () => {
+  it('closes scopes before yielding and after a synchronous failure', async () => {
+    const pushErrorScope = vi.fn();
+    const popErrorScope = vi.fn(async () => null);
+    const device = { pushErrorScope, popErrorScope } as unknown as GPUDevice;
+    function* batches() {
+      yield Promise.resolve();
+      throw new Error('submit failed');
+    }
+    const run = runGpuBatches(device, batches());
+    expect(popErrorScope).toHaveBeenCalledTimes(2);
+    await expect(run).rejects.toThrow('submit failed');
+    expect(pushErrorScope).toHaveBeenCalledTimes(4);
+    expect(popErrorScope).toHaveBeenCalledTimes(4);
+  });
+
+  it('reports the underlying GPU error when readback also fails', async () => {
+    const device = {
+      pushErrorScope: vi.fn(),
+      popErrorScope: vi
+        .fn()
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ message: 'out of memory' }),
+    } as unknown as GPUDevice;
+    function* batches() {
+      yield Promise.reject(new Error('cannot map'));
+    }
+    await expect(runGpuBatches(device, batches())).rejects.toThrow('out of memory');
+  });
+});
 
 describe.skipIf(!webGPUAvailable)('exact k-NN on WebGPU', () => {
   let device: GPUDevice;
@@ -169,10 +201,66 @@ describe.skipIf(!webGPUAvailable)('exact k-NN on WebGPU', () => {
     }
   });
 
-  it('refuses buffers beyond the device limits before touching the device', async () => {
+  it('streams inputs and results in bounded buffers, preserving global indices and ties', async () => {
+    const train = integerMatrix(113, 9, 42);
+    // 17 inputs per upload. k = 51 gives only five output rows per batch.
+    // The last upload and readback have different sizes from earlier ones.
+    const bufferBytes = 17 * 64;
+    const create = vi.spyOn(device, 'createBuffer');
+    for (const queries of [null, integerMatrix(19, 9, 43)]) {
+      for (const k of [1, 15, 51, 113]) {
+        const { gpu, cpu } = await both(train, 9, k, queries, { bufferBytes, tileRows: 5 });
+        expect(Array.from(gpu.indices)).toEqual(Array.from(cpu.indices));
+        expect(Array.from(gpu.dists)).toEqual(Array.from(cpu.dists));
+      }
+    }
+    expect(Math.max(...create.mock.calls.map(([desc]) => desc.size))).toBe(bufferBytes);
+  });
+
+  it('pads wide rows in bounded scratch chunks without retaining a padded matrix', async () => {
+    const dim = 1025;
+    const train = integerMatrix(1025, dim, 31);
+    const queries = integerMatrix(3, dim, 32);
+    expect(packRows(train, 1025, dim).data).toBe(train);
+    // Aim the last query at the last row, beyond the first 4 MiB upload.
+    queries.set(train.subarray(-dim), 2 * dim);
+    const { gpu, cpu } = await both(train, dim, 5, queries);
+    expect(Array.from(gpu.indices)).toEqual(Array.from(cpu.indices));
+    expect(Array.from(gpu.dists)).toEqual(Array.from(cpu.dists));
+    expect(gpu.indices[10]).toBe(1024);
+  });
+
+  it('can reuse a resident training matrix across smaller query batches', async () => {
+    const train = integerMatrix(65, 2, 37);
+    for (const queries of [null, integerMatrix(141, 2, 38)]) {
+      const { gpu, cpu } = await both(train, 2, 65, queries, { bufferBytes: 65 * 64 });
+      expect(Array.from(gpu.indices)).toEqual(Array.from(cpu.indices));
+      expect(Array.from(gpu.dists)).toEqual(Array.from(cpu.dists));
+    }
+  });
+
+  it('honors cancellation between batches and releases the buffers', async () => {
+    const rows = packRows(integerMatrix(60, 3, 8), 60, 3);
+    const controller = new AbortController();
+    const create = vi.spyOn(device, 'createBuffer');
+    const submit = device.queue.submit.bind(device.queue);
+    vi.spyOn(device.queue, 'submit').mockImplementationOnce((commands) => {
+      submit(commands);
+      controller.abort(new Error('stop streaming'));
+    });
+    await expect(
+      gpuKnn(device, rows, 3, null, { signal: controller.signal, bufferBytes: 512 })
+    ).rejects.toThrow('stop streaming');
+    expect(create.mock.results.length).toBeGreaterThan(0);
+    for (const result of create.mock.results) {
+      if (result.type === 'return') expect(result.value.mapState).toBe('unmapped');
+    }
+  });
+
+  it('refuses a single row beyond the device limits before touching the device', async () => {
     const small = { limits: { maxStorageBufferBindingSize: 1024, maxBufferSize: 1024 } };
     await expect(
-      gpuKnn(small as unknown as GPUDevice, packRows(randomMatrix(100, 4, 1), 100, 4), 5)
+      gpuKnn(small as unknown as GPUDevice, packRows(randomMatrix(100, 257, 1), 100, 257), 5)
     ).rejects.toThrow(/exceeds the device's storage buffer limit \(1024 bytes\)/);
   });
 

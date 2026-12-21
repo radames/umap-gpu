@@ -1,9 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import {
+  computeFuzzyGraphFromKnn,
   computeFuzzySimplicialSet,
   computeTransformFuzzyWeights,
   smoothKnnDist,
 } from '../fuzzy-set';
+import type { KnnLists } from '../knn';
 
 // k-NN rows follow umap-learn's convention: the point itself first (distance
 // 0), then its nearest other points. Exact values against umap-learn are
@@ -121,6 +123,96 @@ describe('computeFuzzySimplicialSet', () => {
     }
     // With 2 fully connected neighbors out of 2, every weight is 1.
     for (const v of lc2.vals) expect(v).toBe(1);
+  });
+
+  it('sums repeated destinations before mixing, skipping self, missing and zero weights', () => {
+    const idx = [
+      [0, 2, 1, 2, 3],
+      [1, 0, -1, -1, -1],
+      [2, -1, -1, -1, -1],
+      [3, -1, -1, -1, -1],
+    ];
+    const empty = [0, Infinity, Infinity, Infinity, Infinity];
+    const dist = [[0, 1, 1, 1, 100], [0, 1, Infinity, Infinity, Infinity], empty, empty];
+    // More fully connected neighbors than log2(5) make the 100-distance
+    // edge underflow. The two unit weights from 0 to 2 sum to 2.
+    const mixed = computeFuzzySimplicialSet(idx, dist, 5, 0.25);
+    expect([...mixed.rows]).toEqual([0, 0, 1, 2]);
+    expect([...mixed.cols]).toEqual([1, 2, 0, 0]);
+    expect([...mixed.vals]).toEqual([1, 0.5, 1, 0.5]);
+    const intersection = computeFuzzySimplicialSet(idx, dist, 5, 0);
+    expect([...intersection.rows]).toEqual([0, 1]);
+    expect([...intersection.cols]).toEqual([1, 0]);
+    expect([...intersection.vals]).toEqual([1, 1]);
+    expect(intersection.vals.buffer.byteLength).toBe(intersection.vals.byteLength);
+  });
+});
+
+describe('flat neighbor lists', () => {
+  it('uses only the requested prefix and applies the cutoff before smoothing without modifying the cache', () => {
+    const lists: KnnLists = {
+      nRows: 5,
+      k: 5,
+      backend: 'cpu',
+      algorithm: 'exact',
+      indices: Int32Array.from([
+        0, 3, 2, 1, 4, 1, 2, 0, 3, 4, 2, 1, 0, 3, 4, 3, 0, 2, 1, 4, 4, 0, 1, 2, 3,
+      ]),
+      distances: Float32Array.from([
+        0, 0.25, 0.5, 2, 2, 0, 0.5, 2, 2, 2, 0, 0.5, 0.5, 0.75, 2, 0, 0.25, 0.75, 2, 2, 0, 2, 2, 2,
+        2,
+      ]),
+    };
+    const indices = lists.indices.slice();
+    const distances = lists.distances.slice();
+    const opts = { localConnectivity: 1, setOpMixRatio: 0.5, disconnectionDistance: 2 };
+    const graph = computeFuzzyGraphFromKnn(lists, 4, opts);
+    // Equivalent to the reference replacing disconnected neighbors with
+    // (-1, inf) and leaving n_neighbors (hence the log2 target) unchanged.
+    const reference = computeFuzzySimplicialSet(
+      [
+        [0, 3, 2, -1],
+        [1, 2, -1, -1],
+        [2, 1, 0, 3],
+        [3, 0, 2, -1],
+        [4, -1, -1, -1],
+      ],
+      [
+        [0, 0.25, 0.5, Infinity],
+        [0, 0.5, Infinity, Infinity],
+        [0, 0.5, 0.5, 0.75],
+        [0, 0.25, 0.75, Infinity],
+        [0, Infinity, Infinity, Infinity],
+      ],
+      4,
+      0.5
+    );
+    expect(graph).toEqual(reference);
+    expect([...graph.rows]).not.toContain(4);
+    expect(computeFuzzyGraphFromKnn(lists, 3, opts).vals).not.toEqual(graph.vals);
+    expect(lists.indices).toEqual(indices);
+    expect(lists.distances).toEqual(distances);
+  });
+
+  it('removes disconnected transform edges, including an entirely disconnected row', () => {
+    const lists: KnnLists = {
+      nRows: 2,
+      k: 5,
+      backend: 'cpu',
+      algorithm: 'exact',
+      indices: Int32Array.from([4, 2, 0, 1, 3, 3, 4, 0, 1, 2]),
+      distances: Float32Array.from([0.1, 0.25, 0.5, 2, 2, 2, 2, 2, 2, 2]),
+    };
+    const graph = computeFuzzyGraphFromKnn(lists, 4, {
+      localConnectivity: 1,
+      bipartite: true,
+      disconnectionDistance: 2,
+    });
+    expect([...graph.rows]).toEqual([0, 0, 0]);
+    expect([...graph.cols]).toEqual([4, 2, 0]);
+    // The two remaining non-leading neighbors should sum to log2(4).
+    expect(graph.vals[1] + graph.vals[2]).toBeCloseTo(2, 4);
+    expect(graph.nVertices).toBe(2);
   });
 });
 

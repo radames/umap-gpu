@@ -1,6 +1,6 @@
-import { computeKnn, flattenRows, listRows, rowViews } from './knn.js';
-import type { KnnLists } from './knn.js';
-import { computeFuzzySimplicialSet, computeTransformFuzzyWeights } from './fuzzy-set.js';
+import { computeKnn, flattenRows } from './knn.js';
+import type { KnnLists, KnnAlgorithm } from './knn.js';
+import { computeFuzzyGraphFromKnn } from './fuzzy-set.js';
 import { cpuSgdTransform } from './fallback/cpu-sgd.js';
 import { makeRng } from './rng.js';
 import { spectralInit } from './spectral-init.js';
@@ -9,7 +9,7 @@ import type { UMAPInput } from './input.js';
 import type { FuzzyGraph } from './fuzzy-set.js';
 import { LayoutRun } from './layout-run.js';
 import type { UMAPBackend } from './layout-run.js';
-import { METRICS } from './metric.js';
+import { METRICS, isAngular } from './metric.js';
 import type { UMAPMetric } from './metric.js';
 
 /**
@@ -46,6 +46,12 @@ export interface UMAPOptions {
    * with Euclidean distances.
    */
   metric?: UMAPMetric;
+  /**
+   * Training neighbor search. 'auto' (default) uses approximate NN-descent
+   * for large datasets. 'exact' compares every pair. transform() always
+   * searches exactly.
+   */
+  knnAlgorithm?: KnnAlgorithm;
   /** Number of optimization epochs (default: auto based on dataset size) */
   nEpochs?: number;
   /** Minimum distance in the embedding (default: 0.1) */
@@ -85,14 +91,14 @@ export interface UMAPOptions {
 
 /**
  * Progress callback for `fit()` / `fit_transform()`. On the CPU path it is
- * called after every epoch; on the GPU path once per synchronisation point
- * (every 10 epochs, and after the last one).
+ * called after every epoch; on the GPU path after every 10
+ * submitted epochs and after the last one.
  *
  * Return `false` to stop optimizing early (the umap-js convention): the fit
  * then resolves normally with the embedding as it is at that point. Any other
  * return value (including `undefined`) continues.
  *
- * @param epoch   - Zero-based index of the last completed epoch.
+ * @param epoch   - Zero-based index of the last epoch processed on CPU or submitted to GPU.
  * @param nEpochs - Total number of epochs.
  */
 export type ProgressCallback = (epoch: number, nEpochs: number) => void | boolean;
@@ -105,7 +111,7 @@ export interface FitOptions {
    * Cancels the fit. An aborted fit rejects with `signal.reason` (an
    * `AbortError` `DOMException` by default) and leaves the model exactly as it
    * was before the call. The signal is checked before the k-NN search, during
-   * it on the CPU (about every 50 ms), after it, and between optimization
+   * it on the CPU (about every 50 ms) and at GPU waits, after it, and between optimization
    * chunks (every epoch on the CPU, every 10 on the GPU); the CPU paths yield
    * to the event loop between checks so that an abort triggered from a timer
    * or UI event is seen.
@@ -117,7 +123,7 @@ export interface FitOptions {
  * Fit UMAP to the given high-dimensional vectors and return a low-dimensional embedding.
  *
  * Pipeline:
- * 1. Exact k-nearest-neighbor search (brute force on WebGPU, with CPU fallback)
+ * 1. Training neighbor search (WebGPU, with CPU fallback)
  * 2. Fuzzy simplicial set construction (graph weights)
  * 3. Spectral initialisation
  * 4. SGD optimization (WebGPU accelerated, with CPU fallback)
@@ -247,6 +253,8 @@ interface Params {
   nNeighbors: number;
   maxNeighbors: number;
   metric: UMAPMetric;
+  knnAlgorithm: KnnAlgorithm;
+  seed: number | undefined;
   nEpochs: number | undefined;
   minDist: number;
   spread: number;
@@ -269,6 +277,8 @@ function resolveParams(opts: UMAPOptions): Params {
     nNeighbors: opts.nNeighbors ?? 15,
     maxNeighbors: opts.maxNeighbors ?? 0,
     metric: opts.metric ?? 'euclidean',
+    knnAlgorithm: opts.knnAlgorithm ?? 'auto',
+    seed: opts.seed,
     nEpochs: opts.nEpochs,
     minDist: opts.minDist ?? 0.1,
     spread: opts.spread ?? 1.0,
@@ -327,6 +337,11 @@ function resolveParams(opts: UMAPOptions): Params {
       `UMAP: init must be 'spectral', 'random' or a Float32Array, got ${String(p.init)}`
     );
   }
+  if (!['auto', 'exact', 'nn-descent'].includes(p.knnAlgorithm)) {
+    throw new Error(
+      `UMAP: knnAlgorithm must be 'auto', 'exact' or 'nn-descent', got ${String(p.knnAlgorithm)}`
+    );
+  }
   if (!METRICS.includes(p.metric)) {
     throw new Error(
       `UMAP: metric must be 'euclidean', 'cosine', 'correlation' or 'manhattan', got ${String(p.metric)}`
@@ -355,7 +370,7 @@ function layoutKey(p: Params): string {
 /**
  * Cached k-NN stage: a float32 copy of the training data (searched again by
  * `transform()`, by a wider k-NN and by a search with another metric) and its
- * exact neighbor lists. Only the data as given is kept: cosine and
+ * neighbor lists. Only the data as given is kept: cosine and
  * correlation searches build their unit rows for each search.
  */
 interface KnnStage {
@@ -363,8 +378,8 @@ interface KnnStage {
   data: Float32Array;
   /** Metric of the neighbor lists. */
   metric: UMAPMetric;
-  /** Row views of `data`. */
-  rows: Float32Array[];
+  algorithm: KnnAlgorithm;
+  seed: number | undefined;
   n: number;
   dim: number;
   /** Neighbor count computed (self included, clamped to n - 1). */
@@ -396,7 +411,7 @@ interface LayoutStage {
   failed: boolean;
 }
 
-/** Epochs per GPU chunk in fit(): one GPU sync, progress call and abort check each. */
+/** Epochs per GPU chunk in fit(): one progress call and abort check each. */
 const GPU_FIT_CHUNK = 10;
 /** How long the CPU optimizer in fit() runs before yielding to the event loop. */
 const CPU_YIELD_MS = 16;
@@ -509,18 +524,18 @@ export class UMAP {
 
   /**
    * Change options on a fitted (or initialized) model. Only the stages that
-   * depend on a changed option are recomputed, lazily, by the next `step()`,
-   * `initializeFit()` or `transform()`:
+   * depend on a changed option are recomputed, lazily, by the next `step()`
+   * or `initializeFit()`. `transform()` keeps using the fitted options.
    *
    * - `minDist`, `spread`, `learningRate`, `repulsionStrength`,
    *   `negativeSampleRate`, `nEpochs`, `nComponents`, `backend` → layout only
-   *   (the k-NN search is exact, so its result does not depend on the
-   *   backend; a new search, if one is needed, uses the new backend);
+   *   (cached neighbors stay valid when switching backend);
    * - `nNeighbors` (up to the neighbor count already searched, see
    *   `maxNeighbors`), `localConnectivity`, `setOpMixRatio` → graph + layout;
    * - `nNeighbors` above it, or `maxNeighbors` above it when nNeighbors needs
-   *   it, or `metric` → k-NN + graph + layout;
-   * - `seed` restarts the random stream; `debug` takes effect immediately.
+   *   it, `knnAlgorithm` or `metric` → k-NN + graph + layout;
+   * - `seed` restarts the random stream and invalidates approximate neighbors.
+   *   `debug` takes effect immediately.
    *
    * A re-run layout starts from the current embedding (a warm start), so
    * points move from where they are instead of jumping; passing `init` here
@@ -551,6 +566,11 @@ export class UMAP {
   /** Total epochs of the current layout run (0 before any run). */
   get totalEpochs(): number {
     return this._layoutStage?.run.nEpochs ?? 0;
+  }
+
+  /** Search used for the cached training graph, or null before fitting or after dispose(). */
+  get activeKnnAlgorithm(): 'exact' | 'nn-descent' | null {
+    return this._knnStage?.knn.algorithm ?? null;
   }
 
   /** Backend of the current layout run, or `null` before any run. */
@@ -659,8 +679,8 @@ export class UMAP {
    * current embedding); `totalEpochs` then refers to the new run. A no-op once
    * the run has finished (see `isFinished`).
    *
-   * On the GPU, the call waits for the GPU to finish its epochs but does not
-   * read the positions back; use `getEmbedding()` when you need them. When the
+   * On the GPU, the call submits epochs and periodically waits to bound the
+   * queue. It skips intermediate readbacks, so use `getEmbedding()` when you need them. When the
    * run completes, the final embedding is read back, stored in
    * `this.embedding`, and the run's GPU buffers are released.
    */
@@ -739,7 +759,8 @@ export class UMAP {
       throw new Error('UMAP.transform(): the model was disposed; call fit() again first');
     }
 
-    const { rows, n: nNew } = normalizeInput(vectors, 'UMAP.transform()', knnStage.dim);
+    const input = normalizeInput(vectors, 'UMAP.transform()', knnStage.dim);
+    const nNew = input.n;
     const p = layout.params;
     const k = layout.graph.k;
     const nc = p.nComponents;
@@ -756,7 +777,7 @@ export class UMAP {
       n: nTrain,
       dim: knnStage.dim,
       k,
-      queries: flattenRows(rows, knnStage.dim),
+      queries: input.flat?.slice() ?? flattenRows(input.rows, knnStage.dim),
       backend: p.backend,
       metric: knnStage.metric,
     });
@@ -764,38 +785,46 @@ export class UMAP {
       console.timeEnd('knn');
       console.log(`UMAP: transform k-NN ran on the ${knn.backend.toUpperCase()}`);
     }
-    const { indices, distances } = listRows(knn, k);
 
     // 2. Build bipartite fuzzy-weight graph (new → training, no symmetrization)
-    const graph = computeTransformFuzzyWeights(indices, distances, k, p.localConnectivity);
+    const graph = computeFuzzyGraphFromKnn(knn, k, {
+      bipartite: true,
+      localConnectivity: p.localConnectivity,
+      disconnectionDistance: isAngular(knnStage.metric) ? 2 : Infinity,
+    });
 
     // 3. Initialize (umap-learn's init_graph_transform): a point with a
     //    weight-1 neighbor starts on it (the lowest such training index);
     //    otherwise at the weighted average of its training neighbors.
     const embeddingNew = new Float32Array(nNew * nc);
-    const sums = new Float64Array(nNew * nc);
-    const weightSums = new Float64Array(nNew);
-    const exact = new Int32Array(nNew).fill(-1);
-    for (let e = 0; e < graph.rows.length; e++) {
-      const i = graph.rows[e];
-      const j = graph.cols[e];
-      const w = graph.vals[e];
-      if (w === 1 && (exact[i] < 0 || j < exact[i])) exact[i] = j;
-      weightSums[i] += w;
-      for (let d = 0; d < nc; d++) sums[i * nc + d] += w * train[j * nc + d];
-    }
+    // The bipartite graph is in query order, so one scratch row suffices.
+    const sums = new Float64Array(nc);
+    let centre: Float64Array | undefined;
+    let e = 0;
     for (let i = 0; i < nNew; i++) {
-      for (let d = 0; d < nc; d++) {
-        if (exact[i] >= 0) {
-          embeddingNew[i * nc + d] = train[exact[i] * nc + d];
-        } else if (weightSums[i] > 0) {
-          embeddingNew[i * nc + d] = sums[i * nc + d] / weightSums[i];
-        } else {
-          // No neighbor with nonzero weight. umap-learn returns NaN here;
-          // place the point at the centre of the training embedding instead.
-          let c = 0;
-          for (let t = 0; t < nTrain; t++) c += train[t * nc + d];
-          embeddingNew[i * nc + d] = c / nTrain;
+      sums.fill(0);
+      let weight = 0;
+      let exact = -1;
+      while (e < graph.rows.length && graph.rows[e] === i) {
+        const j = graph.cols[e];
+        const w = graph.vals[e++];
+        if (w === 1 && (exact < 0 || j < exact)) exact = j;
+        weight += w;
+        for (let d = 0; d < nc; d++) sums[d] += w * train[j * nc + d];
+      }
+      if (weight === 0) {
+        // umap-learn returns NaN here. Keep disconnected queries finite.
+        if (!centre) {
+          centre = new Float64Array(nc);
+          for (let t = 0; t < nTrain; t++) {
+            for (let d = 0; d < nc; d++) centre[d] += train[t * nc + d];
+          }
+          for (let d = 0; d < nc; d++) centre[d] /= nTrain;
+        }
+        embeddingNew.set(centre, i * nc);
+      } else {
+        for (let d = 0; d < nc; d++) {
+          embeddingNew[i * nc + d] = exact >= 0 ? train[exact * nc + d] : sums[d] / weight;
         }
       }
     }
@@ -878,7 +907,13 @@ export class UMAP {
 
   private _knnValid(p: Params): boolean {
     const s = this._knnStage;
-    return !!s && s.metric === p.metric && Math.min(p.nNeighbors, s.n - 1) <= s.k;
+    return (
+      !!s &&
+      s.metric === p.metric &&
+      s.algorithm === p.knnAlgorithm &&
+      (Object.is(s.seed, p.seed) || s.knn.algorithm === 'exact') &&
+      Math.min(p.nNeighbors, s.n - 1) <= s.k
+    );
   }
 
   private _graphValid(p: Params, knn: KnnStage): boolean {
@@ -904,11 +939,12 @@ export class UMAP {
     p: Params,
     signal?: AbortSignal
   ): Promise<KnnStage> {
-    const { rows, n, dim } = normalizeInput(vectors, what);
+    const input = normalizeInput(vectors, what);
+    const { n, dim } = input;
     if (n < 2) {
       throw new Error(`${what}: at least 2 points are required`);
     }
-    return this._buildKnn(flattenRows(rows, dim), n, dim, p, signal);
+    return this._buildKnn(input.flat?.slice() ?? flattenRows(input.rows, dim), n, dim, p, signal);
   }
 
   /**
@@ -924,31 +960,38 @@ export class UMAP {
   ): Promise<KnnStage> {
     const k = Math.min(p.maxNeighbors, n - 1);
     if (p.debug) console.time('knn');
-    const { metric } = p;
-    const knn = await computeKnn({ train: data, n, dim, k, backend: p.backend, metric, signal });
+    const { metric, knnAlgorithm: algorithm, seed } = p;
+    const knn = await computeKnn({
+      train: data,
+      n,
+      dim,
+      k,
+      backend: p.backend,
+      metric,
+      algorithm,
+      seed,
+      signal,
+    });
     if (p.debug) {
       console.timeEnd('knn');
-      console.log(`UMAP: k-NN (${metric}) ran on the ${knn.backend.toUpperCase()}`);
+      console.log(
+        `UMAP: k-NN (${metric}, ${knn.algorithm}) ran on the ${knn.backend.toUpperCase()}`
+      );
     }
-    return { data, metric, rows: rowViews(data, n, dim), n, dim, k, knn };
+    return { data, metric, algorithm, seed, n, dim, k, knn };
   }
 
   /**
-   * Fuzzy graph from the first `k` columns of the cached neighbor lists. The
-   * search is exact and the lists are sorted by (distance, index), so this is
-   * the graph a search for exactly `k` neighbors gives.
+   * Fuzzy graph from the first `k` columns of the sorted neighbor lists.
    */
   private _buildGraph(knn: KnnStage, p: Params): GraphStage {
     const k = Math.min(p.nNeighbors, knn.n - 1);
-    const { indices, distances } = listRows(knn.knn, k);
     if (p.debug) console.time('fuzzy-set');
-    const graph = computeFuzzySimplicialSet(
-      indices,
-      distances,
-      k,
-      p.setOpMixRatio,
-      p.localConnectivity
-    );
+    const graph = computeFuzzyGraphFromKnn(knn.knn, k, {
+      setOpMixRatio: p.setOpMixRatio,
+      localConnectivity: p.localConnectivity,
+      disconnectionDistance: isAngular(knn.metric) ? 2 : Infinity,
+    });
     if (p.debug) console.timeEnd('fuzzy-set');
     return {
       knn,
@@ -992,7 +1035,7 @@ export class UMAP {
     } else {
       // Spectral initial embedding, scaled into [0, 10].
       if (p.debug) console.time('init');
-      initial = spectralInit(pruned, n, nc, this._rng, graph.knn.rows, graph.knn.metric);
+      initial = spectralInit(pruned, n, nc, this._rng, graph.knn, graph.knn.metric);
       if (p.debug) console.timeEnd('init');
     }
 
@@ -1138,6 +1181,7 @@ export function pruneGraph(graph: FuzzyGraph, nEpochs: number): FuzzyGraph {
   const threshold = Math.fround(max / nEpochs);
   let m = 0;
   for (let e = 0; e < graph.vals.length; e++) if (graph.vals[e] >= threshold) m++;
+  if (m === graph.vals.length) return graph;
   const rows = new Uint32Array(m);
   const cols = new Uint32Array(m);
   const vals = new Float32Array(m);

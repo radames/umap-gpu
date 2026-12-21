@@ -6,14 +6,16 @@
  * Skipped when WebGPU is unavailable (the `webgpu` package or a driver is
  * missing). navigator.gpu is installed in this worker only, in beforeAll.
  */
-import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { UMAP } from '../umap';
-import { getGPUDevice } from '../gpu/device';
-import { AUTO_GPU_MIN_POINTS, resolveBackend } from '../layout-run';
+import { getGPUDevice, getSgdPipelines } from '../gpu/device';
+import { GPUSgdRun } from '../gpu/sgd';
+import { makeRng } from '../rng';
+import { AUTO_GPU_MIN_POINTS, LayoutRun, resolveBackend } from '../layout-run';
 
 const webGPUAvailable: boolean = (globalThis as Record<string, unknown>).__webGPUAvailable === true;
 
@@ -103,6 +105,96 @@ describe.skipIf(!webGPUAvailable)('real-time API on WebGPU', () => {
       await stepToEnd(umap, chunk);
       expect(arr(umap.embedding)).toEqual(arr(a));
     }
+  });
+
+  it.each([2, 3])('batches epochs and covers a 2D grid for %i components', async (dim) => {
+    const pipelines = await getSgdPipelines(device);
+    // Constrain both dispatches to two workgroups per axis. This exercises
+    // the same path as >16M edges without a huge allocation in CI.
+    const submit = vi.fn(device.queue.submit.bind(device.queue));
+    const limited = {
+      limits: {
+        maxBufferSize: 4096,
+        maxStorageBufferBindingSize: 4096,
+        maxComputeWorkgroupsPerDimension: 2,
+        minUniformBufferOffsetAlignment: device.limits.minUniformBufferOffsetAlignment,
+      },
+      createBuffer: device.createBuffer.bind(device),
+      createBindGroup: device.createBindGroup.bind(device),
+      createCommandEncoder: device.createCommandEncoder.bind(device),
+      queue: { submit, writeBuffer: device.queue.writeBuffer.bind(device.queue) },
+    } as unknown as GPUDevice;
+    const vertices = 300;
+    const head = Uint32Array.from({ length: 900 }, (_, i) => i % vertices);
+    const tail = Uint32Array.from(head, (i) => (i + 1) % vertices);
+    const initial = Float32Array.from({ length: vertices * dim }, (_, i) => Math.sin(i));
+    async function optimize(gpu: GPUDevice, chunk: number) {
+      const run = new GPUSgdRun(
+        gpu,
+        pipelines,
+        initial,
+        head,
+        tail,
+        new Float32Array(head.length).fill(1),
+        vertices,
+        dim,
+        23,
+        { a: 1, b: 1, gamma: 1, negativeSampleRate: 5 },
+        makeRng(7)
+      );
+      try {
+        while (run.epoch < run.nEpochs) await run.runEpochs(chunk);
+        return await run.read();
+      } finally {
+        run.end();
+      }
+    }
+    const actual = await optimize(limited, 23);
+    expect(submit).toHaveBeenCalledTimes(4); // 10 + 10 + 3 epochs, then readback
+    expect(actual).toEqual(await optimize(device, 1));
+    expect(actual.at(-1)).not.toBe(initial.at(-1));
+    expect(live()).toBe(0);
+    const tiny = { ...limited, limits: { ...limited.limits, maxBufferSize: 1024 } };
+    await expect(optimize(tiny, 1)).rejects.toThrow(/storage buffer limit/);
+    expect(live()).toBe(0);
+  });
+
+  it('recovers from a failed GPU readback under auto and releases resources', async () => {
+    const count = AUTO_GPU_MIN_POINTS;
+    const run = await LayoutRun.start({
+      graph: {
+        nVertices: count,
+        rows: new Uint32Array([0, 1]),
+        cols: new Uint32Array([1, 0]),
+        vals: new Float32Array([1, 1]),
+      },
+      epochsPerSample: new Float64Array([1, 1]),
+      initial: Float32Array.from({ length: count * 2 }, (_, i) => i),
+      nVertices: count,
+      nComponents: 2,
+      nEpochs: 3,
+      params: { a: 1, b: 1, gamma: 1, negativeSampleRate: 0 },
+      rng: makeRng(7),
+      backend: 'auto',
+    });
+    const read = vi.spyOn(GPUSgdRun.prototype, 'read').mockRejectedValueOnce(new Error('GPU lost'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(run.backend).toBe('gpu');
+      await run.runEpochs(2);
+      const result = await run.read();
+      expect(result[0]).toBeGreaterThan(0);
+      expect(run.backend).toBe('cpu');
+      expect(run.epoch).toBe(2);
+      expect(live()).toBe(0);
+      await run.runEpochs(1);
+    } finally {
+      read.mockRestore();
+      warn.mockRestore();
+      run.end();
+    }
+    expect(run.epoch).toBe(3);
+    expect(run.live).toBe(false);
   });
 
   it('the k-NN stage keeps no GPU buffer', async () => {

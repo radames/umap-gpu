@@ -70,18 +70,19 @@ export class LayoutRun {
   private cpu: CpuSgdRun | null = null;
   private gpu: GPUSgdRun | null = null;
   private ended = false;
-  private readonly initial: Float32Array;
+  private fallback: LayoutRunConfig | null = null;
+  private finalEpoch = 0;
+  private activeBackend: 'cpu' | 'gpu' = 'cpu';
 
-  private constructor(private readonly config: LayoutRunConfig) {
-    this.initial = config.initial.slice();
-  }
+  private constructor(readonly nEpochs: number) {}
 
   /**
    * Start a run on the backend `config.backend` resolves to. Rejects if
    * `backend` is `'gpu'` and WebGPU can't be initialised.
    */
   static async start(config: LayoutRunConfig): Promise<LayoutRun> {
-    const run = new LayoutRun(config);
+    const run = new LayoutRun(config.nEpochs);
+    const initial = config.initial.slice();
     // Nothing to optimize: no need for the GPU (nor its per-edge seeds).
     const empty = config.nEpochs === 0 || config.graph.rows.length === 0;
     if (!empty && resolveBackend(config.backend, config.nVertices) === 'gpu') {
@@ -91,10 +92,10 @@ export class LayoutRun {
         }
         const sgd = new GPUSgd();
         await sgd.init();
-        run.gpu = sgd.begin(
-          run.initial,
-          new Uint32Array(config.graph.rows),
-          new Uint32Array(config.graph.cols),
+        run.gpu = await sgd.begin(
+          initial,
+          config.graph.rows,
+          config.graph.cols,
           config.epochsPerSample,
           config.nVertices,
           config.nComponents,
@@ -102,6 +103,8 @@ export class LayoutRun {
           config.params,
           config.rng
         );
+        run.activeBackend = 'gpu';
+        if (config.backend === 'auto') run.fallback = { ...config, initial };
       } catch (err) {
         if (config.backend === 'gpu') {
           throw new Error(`UMAP: backend 'gpu' was requested but WebGPU failed: ${describe(err)}`);
@@ -109,26 +112,22 @@ export class LayoutRun {
         console.warn('WebGPU SGD failed, falling back to CPU:', err);
       }
     }
-    if (!run.gpu) run.cpu = run.makeCpuRun();
+    if (!run.gpu) run.cpu = LayoutRun.makeCpuRun(config, initial);
     return run;
   }
 
   /** The backend actually running the optimization. */
   get backend(): 'gpu' | 'cpu' {
-    return this.gpu ? 'gpu' : 'cpu';
+    return this.activeBackend;
   }
 
   get epoch(): number {
-    return this.gpu ? this.gpu.epoch : this.cpu ? this.cpu.epoch : 0;
-  }
-
-  get nEpochs(): number {
-    return this.config.nEpochs;
+    return this.gpu?.epoch ?? this.cpu?.epoch ?? this.finalEpoch;
   }
 
   /** True until all epochs ran or `end()` was called. */
   get live(): boolean {
-    return !this.ended && this.epoch < this.config.nEpochs;
+    return !this.ended && this.epoch < this.nEpochs;
   }
 
   get isEnded(): boolean {
@@ -150,13 +149,7 @@ export class LayoutRun {
       try {
         return await this.gpu.runEpochs(count);
       } catch (err) {
-        if (this.ended || this.config.backend !== 'auto') throw err;
-        console.warn('WebGPU SGD failed mid-run, continuing on the CPU:', err);
-        const done = this.gpu.epoch;
-        this.gpu.end();
-        this.gpu = null;
-        this.cpu = this.makeCpuRun();
-        this.cpu.runEpochs(done);
+        this.recover(err);
       }
     }
     return this.cpu!.runEpochs(count, onEpoch);
@@ -168,20 +161,41 @@ export class LayoutRun {
    */
   async read(): Promise<Float32Array> {
     this.assertLive(true);
-    if (this.gpu) return this.gpu.read();
-    return this.cpu ? this.cpu.headEmbedding.slice() : this.initial.slice();
+    if (this.gpu) {
+      try {
+        return await this.gpu.read();
+      } catch (err) {
+        this.recover(err);
+      }
+    }
+    return this.cpu!.headEmbedding.slice();
   }
 
-  /** Release the run's resources (GPU buffers). Safe to call more than once. */
+  /** Retain only progress and backend metadata in the model after fitting. */
   end(): void {
     if (this.ended) return;
+    this.finalEpoch = this.epoch;
     this.ended = true;
     this.gpu?.end();
+    this.gpu = null;
+    this.cpu = null;
+    this.fallback = null;
   }
 
-  private makeCpuRun(): CpuSgdRun {
-    const { graph, epochsPerSample, nVertices, nComponents, nEpochs, params, rng } = this.config;
-    const embedding = this.initial.slice();
+  private recover(err: unknown): void {
+    if (this.ended || !this.fallback || !this.gpu) throw err;
+    console.warn('WebGPU SGD failed mid-run, continuing on the CPU:', err);
+    const done = this.gpu.epoch;
+    this.gpu.end();
+    this.gpu = null;
+    this.cpu = LayoutRun.makeCpuRun(this.fallback, this.fallback.initial);
+    this.activeBackend = 'cpu';
+    this.fallback = null;
+    this.cpu.runEpochs(done);
+  }
+
+  private static makeCpuRun(config: LayoutRunConfig, embedding: Float32Array): CpuSgdRun {
+    const { graph, epochsPerSample, nVertices, nComponents, nEpochs, params, rng } = config;
     return new CpuSgdRun(
       embedding,
       embedding,
@@ -199,7 +213,7 @@ export class LayoutRun {
 
   private assertLive(allowFinished = false): void {
     if (this.ended) throw new Error('UMAP: this layout run has ended');
-    if (!allowFinished && this.epoch >= this.config.nEpochs) {
+    if (!allowFinished && this.epoch >= this.nEpochs) {
       throw new Error('UMAP: this layout run has already finished');
     }
   }

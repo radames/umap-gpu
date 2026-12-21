@@ -63,6 +63,8 @@ export function sgdDispatchSize(length: number, limit: number): [number, number]
  * number of times) → `GPUSgdRun.read()` → `GPUSgdRun.end()` (release), so a
  * caller can advance the layout a few epochs at a time. `optimize()` does all
  * of it in one call.
+ *
+ * @internal
  */
 export class GPUSgd {
   private device!: GPUDevice;

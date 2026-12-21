@@ -4,18 +4,19 @@
   "description": "UMAP for the browser: exact or approximate k-NN and SGD on WebGPU, with a CPU fallback",
   "type": "module",
   "main": "dist/index.js",
-  "types": "dist/index.d.ts",
+  "types": "dist/umap-gpu.d.ts",
   "sideEffects": false,
   "exports": {
     ".": {
       "import": {
-        "types": "./dist/index.d.ts",
+        "types": "./dist/umap-gpu.d.ts",
         "default": "./dist/index.js"
       }
     }
   },
   "files": [
-    "dist"
+    "dist/index.js",
+    "dist/umap-gpu.d.ts"
   ],
   "engines": {
     "node": ">=18"
@@ -34,7 +35,7 @@
   },
   "homepage": "https://radames.github.io/umap-gpu/",
   "scripts": {
-    "build": "vite build && tsc",
+    "build": "vite build && tsc && api-extractor run",
     "dev": "vite",
     "test": "vitest run",
     "bench": "npx vitest run --config vitest.bench.config.ts benchmark/index.ts",
@@ -43,7 +44,7 @@
     "demo:build": "vite build --mode demo",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
-    "docs:generate": "npm run build && api-extractor run && npm run docs:build",
+    "docs:generate": "npm run build && npm run docs:build",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

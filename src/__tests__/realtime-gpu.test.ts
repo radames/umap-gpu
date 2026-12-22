@@ -13,8 +13,11 @@ import { fileURLToPath } from 'node:url';
 
 import { UMAP } from '../umap';
 import { getGPUDevice, getSgdPipelines } from '../gpu/device';
-import { GPUSgdRun } from '../gpu/sgd';
+import { GPUSgd, GPUSgdRun, isSymmetricGraph } from '../gpu/sgd';
 import { makeRng } from '../rng';
+import { computeFuzzySimplicialSet } from '../fuzzy-set';
+import { computeEpochsPerSample, pruneGraph } from '../umap';
+import { exactKnn } from './test-helpers';
 import { AUTO_GPU_MIN_POINTS, LayoutRun, resolveBackend } from '../layout-run';
 
 const webGPUAvailable: boolean = (globalThis as Record<string, unknown>).__webGPUAvailable === true;
@@ -108,7 +111,7 @@ describe.skipIf(!webGPUAvailable)('real-time API on WebGPU', () => {
   });
 
   it.each([2, 3])('batches epochs and covers a 2D grid for %i components', async (dim) => {
-    const pipelines = await getSgdPipelines(device);
+    const pipelines = await getSgdPipelines(device, dim);
     // Constrain both dispatches to two workgroups per axis. This exercises
     // the same path as >16M edges without a huge allocation in CI.
     const submit = vi.fn(device.queue.submit.bind(device.queue));
@@ -157,6 +160,57 @@ describe.skipIf(!webGPUAvailable)('real-time API on WebGPU', () => {
     const tiny = { ...limited, limits: { ...limited.limits, maxBufferSize: 1024 } };
     await expect(optimize(tiny, 1)).rejects.toThrow(/storage buffer limit/);
     expect(live()).toBe(0);
+  });
+
+  // 1-3: usual sizes; 64 and 65: either side of the shader's LOCAL_DIMS.
+  it.each([1, 2, 3, 5, 64, 65])(
+    'gives a symmetric graph the same result with and without the tail scatter (%i components)',
+    async (dim) => {
+      const knn = exactKnn(data, 10);
+      const graph = pruneGraph(computeFuzzySimplicialSet(knn.indices, knn.distances, 10), 60);
+      const eps = computeEpochsPerSample(graph.vals, 60);
+      const initial = Float32Array.from({ length: n * dim }, (_, i) => 5 + 5 * Math.sin(i * i));
+      const sgd = new GPUSgd();
+      await sgd.init();
+      // No repulsion: its samples depend on the edge order through the seeds.
+      const params = { a: 1.5, b: 0.9, gamma: 0, negativeSampleRate: 0 };
+      const optimize = (rows: Uint32Array, cols: Uint32Array, periods: ArrayLike<number>) =>
+        sgd.optimize(initial, rows, cols, periods, n, dim, 60, params);
+
+      const bits = (periods: ArrayLike<number>) =>
+        new Uint32Array(Float32Array.from(periods).buffer);
+      expect(isSymmetricGraph(graph.rows, graph.cols, bits(eps))).toBe(true);
+      const direct = await optimize(graph.rows, graph.cols, eps);
+      // An extra edge that never fires makes the graph asymmetric: it scatters.
+      const rows = Uint32Array.from([...graph.rows, 0]);
+      const cols = Uint32Array.from([...graph.cols, 1]);
+      const periods = [...eps, -1];
+      expect(isSymmetricGraph(rows, cols, bits(periods))).toBe(false);
+      expect(arr(await optimize(rows, cols, periods))).toEqual(arr(direct));
+      expect(arr(direct)).not.toEqual(arr(initial));
+    }
+  );
+
+  it('moves both endpoints of a directed edge by opposite amounts', async () => {
+    const sgd = new GPUSgd();
+    await sgd.init();
+    for (const dim of [2, 3]) {
+      const initial = new Float32Array(2 * dim).fill(-1, 0, dim).fill(1, dim);
+      const result = await sgd.optimize(
+        initial,
+        new Uint32Array([0]),
+        new Uint32Array([1]),
+        [1],
+        2,
+        dim,
+        2,
+        { a: 1, b: 1, gamma: 0, negativeSampleRate: 0 }
+      );
+      for (let d = 0; d < dim; d++) {
+        expect(result[d]).toBeGreaterThan(-1);
+        expect(result[dim + d]).toBe(-result[d]);
+      }
+    }
   });
 
   it('recovers from a failed GPU readback under auto and releases resources', async () => {

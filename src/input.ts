@@ -24,14 +24,9 @@ export interface NormalizedInput {
  * Validate `input` and return it as a list of rows.
  *
  * Throws a descriptive error for empty input, zero-length or ragged rows,
- * non-finite values or values beyond the float32 range, and (when `expectedDim` is given) a dimensionality
- * mismatch with the data the model was fitted on.
+ * and non-finite values or values beyond the float32 range.
  */
-export function normalizeInput(
-  input: UMAPInput,
-  what: string,
-  expectedDim?: number
-): NormalizedInput {
+export function normalizeInput(input: UMAPInput, what: string): NormalizedInput {
   let rows: VectorRows;
   let dim: number;
 
@@ -88,11 +83,6 @@ export function normalizeInput(
       }
     }
     const n = data.length / dim;
-    if (expectedDim !== undefined && dim !== expectedDim) {
-      throw new Error(
-        `${what}: points have ${dim} dimensions but the model was fitted on ${expectedDim}`
-      );
-    }
     // The training and query paths consume the flat matrix directly.
     return {
       flat: data,
@@ -108,12 +98,6 @@ export function normalizeInput(
     };
   } else {
     throw new Error(`${what}: expected number[][], Float32Array[] or { data: Float32Array, dim }`);
-  }
-
-  if (expectedDim !== undefined && dim !== expectedDim) {
-    throw new Error(
-      `${what}: points have ${dim} dimensions but the model was fitted on ${expectedDim}`
-    );
   }
 
   return { rows, n: rows.length, dim };

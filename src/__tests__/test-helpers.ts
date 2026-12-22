@@ -8,6 +8,56 @@ export function randomMatrix(n: number, dim: number, seed: number): Float32Array
   return out;
 }
 
+/** Points on a smooth surface that moves with `t`, with new noise per frame. */
+export function movingSurface(t: number, points: number, dim: number): Float32Array {
+  const place = makeRng(5);
+  const noise = makeRng(1000 + t);
+  const out = new Float32Array(points * dim);
+  for (let i = 0; i < points; i++) {
+    const u = place() * 6;
+    const v = place() * 6;
+    for (let c = 0; c < dim; c++) {
+      out[i * dim + c] =
+        Math.sin(u * (1 + (c % 3) / 2) + c + t * 0.04) +
+        Math.cos(v * (1 + (c % 4) / 3) + 2 * c - t * 0.05) +
+        0.02 * (noise() - 0.5);
+    }
+  }
+  return out;
+}
+
+/**
+ * Set `navigator.gpu` in the calling test file's worker. Call it from
+ * `beforeAll`, so that other tests keep running without WebGPU.
+ */
+export async function installWebGPU(): Promise<void> {
+  const { create } = await import('webgpu');
+  const gpu = create([]);
+  if (typeof globalThis.navigator === 'undefined') {
+    Object.defineProperty(globalThis, 'navigator', { value: { gpu }, configurable: true });
+  } else {
+    (globalThis.navigator as { gpu?: unknown }).gpu = gpu;
+  }
+}
+
+/**
+ * Small integers around 8 shared centres. Every distance is an exact integer
+ * in float32 and float64, with many ties, and most candidates are far beyond
+ * the nearest neighbors, so an exact search can stop early on them.
+ */
+export function clusteredIntegers(n: number, dim: number, seed: number): Float32Array {
+  const rng = makeRng(seed);
+  const centres = Float32Array.from({ length: 8 * dim }, () => Math.floor(rng() * 12));
+  const out = new Float32Array(n * dim);
+  for (let i = 0; i < n; i++) {
+    const centre = Math.floor(rng() * 8) * dim;
+    for (let c = 0; c < dim; c++) {
+      out[i * dim + c] = centres[centre + c] + (rng() < 0.05 ? 1 : 0);
+    }
+  }
+  return out;
+}
+
 /**
  * The first `k` columns of each row of `lists`, as views. With exact search
  * these are the lists a search for `k` neighbors returns.

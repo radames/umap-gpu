@@ -8,6 +8,8 @@ import sgdShaderCode from './shaders/sgd.wgsl?raw';
 import applyForcesShaderCode from './shaders/apply-forces.wgsl?raw';
 import descentShaderCode from './shaders/nn-descent.wgsl?raw';
 import knnShaderCode from './shaders/knn.wgsl?raw';
+import graphShaderCode from './shaders/fuzzy-graph.wgsl?raw';
+import type { UMAPBackend } from '../layout-run.js';
 import type { KnnKernel } from '../metric.js';
 
 /** @internal */
@@ -18,8 +20,31 @@ export function gpuFailure(error: unknown): Error {
   });
 }
 
+/**
+ * After a GPU stage failed with `err`: rethrow if the call was aborted or
+ * `backend` requires the GPU, else warn, and the caller continues on the CPU.
+ *
+ * @internal
+ */
+export function fallBackToCpu(
+  err: unknown,
+  backend: UMAPBackend,
+  stage: string,
+  signal?: AbortSignal
+): void {
+  if (signal?.aborted) throw err;
+  if (backend === 'gpu') throw gpuFailure(err);
+  console.warn(`WebGPU ${stage} failed, falling back to CPU:`, err);
+}
+
 let cachedDevice: GPUDevice | null = null;
 let pendingDevice: Promise<GPUDevice | null> | null = null;
+const lostDevices = new WeakSet<GPUDevice>();
+
+/** Whether `device`, and with it every buffer made on it, was lost. @internal */
+export function isDeviceLost(device: GPUDevice): boolean {
+  return lostDevices.has(device);
+}
 
 /**
  * Request and cache a WebGPU device. Returns null if WebGPU is not available.
@@ -50,9 +75,11 @@ export async function getGPUDevice(): Promise<GPUDevice | null> {
     cachedDevice = device;
     // Clear the device and everything compiled for it if the device is lost.
     device.lost.then(() => {
+      lostDevices.add(device);
       if (cachedDevice === device) cachedDevice = null;
       pipelineCache.delete(device);
       knnPipelineCache.delete(device);
+      graphPipelineCache.delete(device);
     });
     return device;
   })();
@@ -69,26 +96,31 @@ export interface SgdPipelines {
   applyForces: GPUComputePipeline;
 }
 
-const pipelineCache = new WeakMap<GPUDevice, Promise<SgdPipelines>>();
+const pipelineCache = new WeakMap<GPUDevice, Map<number, Promise<SgdPipelines>>>();
 
 /**
- * The SGD and apply-forces compute pipelines for `device`, compiled once per
- * device and reused by every fit (shader compilation is the slowest part of
- * starting a GPU run). The entry is dropped when the device is lost, and when
- * compilation fails so a later call can retry.
+ * The SGD and apply-forces pipelines for `device`, compiled once per device and
+ * `nComponents` (a constant in the SGD shader). An entry is dropped when the
+ * device is lost, and when compilation fails so a later call can retry.
  *
  * @internal
  */
-export function getSgdPipelines(device: GPUDevice): Promise<SgdPipelines> {
-  let entry = pipelineCache.get(device);
+export function getSgdPipelines(device: GPUDevice, nComponents: number): Promise<SgdPipelines> {
+  let cache = pipelineCache.get(device);
+  if (!cache) {
+    cache = new Map();
+    pipelineCache.set(device, cache);
+  }
+  const pipelines = cache;
+  let entry = pipelines.get(nComponents);
   if (!entry) {
-    entry = (async () => ({
-      sgd: await createPipeline(device, sgdShaderCode),
-      applyForces: await createPipeline(device, applyForcesShaderCode),
-    }))();
-    pipelineCache.set(device, entry);
+    entry = Promise.all([
+      createPipeline(device, `const N_COMPONENTS = ${nComponents}u;\n${sgdShaderCode}`),
+      createPipeline(device, applyForcesShaderCode),
+    ]).then(([sgd, applyForces]) => ({ sgd, applyForces }));
+    pipelines.set(nComponents, entry);
     entry.catch(() => {
-      if (pipelineCache.get(device) === entry) pipelineCache.delete(device);
+      if (pipelines.get(nComponents) === entry) pipelines.delete(nComponents);
     });
   }
   return entry;
@@ -98,14 +130,16 @@ const knnPipelineCache = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePi
 
 /**
  * Compile each combination of search algorithm and distance kernel once per
- * device. The split variant handles a matrix spanning several GPU buffers.
+ * device. The split variant handles a matrix spanning several GPU buffers;
+ * `wide` selects the NN-descent loops for high-dimensional rows.
  *
  * @internal
  */
 export function getKnnPipeline(
   device: GPUDevice,
   kernel: KnnKernel = 'sqeuclidean',
-  variant: 'exact' | 'descent' | 'split' = 'exact'
+  variant: 'exact' | 'descent' | 'split' = 'exact',
+  wide = false
 ): Promise<GPUComputePipeline> {
   let pipelines = knnPipelineCache.get(device);
   if (!pipelines) {
@@ -113,12 +147,13 @@ export function getKnnPipeline(
     knnPipelineCache.set(device, pipelines);
   }
   const cache = pipelines;
-  const key = variant + '-' + kernel;
+  const key = variant + '-' + kernel + (wide ? '-wide' : '');
   let entry = cache.get(key);
   if (!entry) {
     const constants: Record<string, number> = {};
     if (kernel === 'manhattan') constants.MANHATTAN = 1;
     if (variant === 'split') constants.SPLIT = 1;
+    if (wide) constants.WIDE = 1;
     entry = createPipeline(
       device,
       variant === 'exact' ? knnShaderCode : descentShaderCode,
@@ -132,16 +167,41 @@ export function getKnnPipeline(
   return entry;
 }
 
+/** The passes of fuzzy-graph.wgsl. @internal */
+export interface GraphPipelines {
+  strengths: GPUComputePipeline;
+  combine: GPUComputePipeline;
+  schedule: GPUComputePipeline;
+}
+
+const graphPipelineCache = new WeakMap<GPUDevice, Promise<GraphPipelines>>();
+
+/** Compile the fuzzy-graph passes once per device. @internal */
+export function getGraphPipelines(device: GPUDevice): Promise<GraphPipelines> {
+  let entry = graphPipelineCache.get(device);
+  if (!entry) {
+    entry = Promise.all(
+      ['strengths', 'combine', 'schedule'].map((pass) =>
+        createPipeline(device, graphShaderCode, undefined, pass)
+      )
+    ).then(([strengths, combine, schedule]) => ({ strengths, combine, schedule }));
+    graphPipelineCache.set(device, entry);
+    entry.catch(() => graphPipelineCache.delete(device));
+  }
+  return entry;
+}
+
 function createPipeline(
   device: GPUDevice,
   code: string,
-  constants?: Record<string, number>
+  constants?: Record<string, number>,
+  entryPoint = 'main'
 ): Promise<GPUComputePipeline> {
   const descriptor: GPUComputePipelineDescriptor = {
     layout: 'auto',
     compute: {
       module: device.createShaderModule({ code }),
-      entryPoint: 'main',
+      entryPoint,
       ...(constants ? { constants } : {}),
     },
   };

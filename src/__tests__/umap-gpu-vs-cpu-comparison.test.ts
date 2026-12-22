@@ -374,7 +374,7 @@ describe.skipIf(!webGPUAvailable)('WebGPU embedding quality vs umap-learn', () =
     let sumP = 0;
     for (const { seed } of quality) {
       const rng = makeRng(seed);
-      const init = spectralInit(graph, n, 2, rng, data);
+      const init = await spectralInit(graph, n, 2, rng, data);
       const emb = await gpu.optimize(
         init,
         new Uint32Array(graph.rows),

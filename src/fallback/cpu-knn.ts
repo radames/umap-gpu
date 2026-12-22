@@ -30,6 +30,9 @@ export type Checkpoint = () => Promise<void>;
 /** Milliseconds of work between two checkpoints. */
 const CHUNK_MS = 50;
 
+/** Coordinates summed between two early-exit checks; a multiple of 4. */
+const CHECK_EVERY = 32;
+
 /**
  * Exact k-NN of `queries` (`m × dim`, row-major) among `train` (`n × dim`).
  * With `queries` null, the queries are the training rows and each one lists
@@ -117,7 +120,56 @@ export async function cpuKnn(
     return s0 + s1 + (s2 + s3);
   };
 
+  // The same sums for wide rows, giving up early: they return the distance if
+  // it is below `limit`, and otherwise some value >= `limit`. The terms are
+  // never negative and rounding is monotonic, so once a partial sum reaches
+  // `limit` the full sum would too.
+  const sqEuclideanUpTo = (a: number, b: number, limit: number): number => {
+    let s0 = 0;
+    let s1 = 0;
+    let s2 = 0;
+    let s3 = 0;
+    let c = 0;
+    for (;;) {
+      const end = Math.min(c + CHECK_EVERY, stride);
+      for (; c < end; c += 4) {
+        const d0 = Q[a + c] - X[b + c];
+        const d1 = Q[a + c + 1] - X[b + c + 1];
+        const d2 = Q[a + c + 2] - X[b + c + 2];
+        const d3 = Q[a + c + 3] - X[b + c + 3];
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+      }
+      const s = s0 + s1 + (s2 + s3);
+      if (c === stride || s >= limit) return s;
+    }
+  };
+
+  const manhattanUpTo = (a: number, b: number, limit: number): number => {
+    let s0 = 0;
+    let s1 = 0;
+    let s2 = 0;
+    let s3 = 0;
+    let c = 0;
+    for (;;) {
+      const end = Math.min(c + CHECK_EVERY, stride);
+      for (; c < end; c += 4) {
+        s0 += Math.abs(Q[a + c] - X[b + c]);
+        s1 += Math.abs(Q[a + c + 1] - X[b + c + 1]);
+        s2 += Math.abs(Q[a + c + 2] - X[b + c + 2]);
+        s3 += Math.abs(Q[a + c + 3] - X[b + c + 3]);
+      }
+      const s = s0 + s1 + (s2 + s3);
+      if (c === stride || s >= limit) return s;
+    }
+  };
+
   const dist = kernel === 'manhattan' ? manhattan : sqEuclidean;
+  const distUpTo = kernel === 'manhattan' ? manhattanUpTo : sqEuclideanUpTo;
+  // Narrower rows have nothing to skip, and the plain loops are faster.
+  const wide = stride > CHECK_EVERY;
 
   // Rows [from, ...) until `until` (a performance.now() deadline); returns the
   // next row. Synchronous, so the engine optimizes it as a plain loop.
@@ -130,14 +182,22 @@ export async function cpuKnn(
         // rows. Row j receives i < j during the passes of rows 0..j-1, in
         // ascending order, then j + 1..n-1 during its own pass, so every row
         // still sees its candidates in ascending index order.
-        for (let j = i + 1; j < n; j++) {
-          const d = dist(a, j * stride);
-          if (d < worst[i]) offer(i, d, j);
-          if (d < worst[j]) offer(j, d, i);
+        if (wide) {
+          for (let j = i + 1; j < n; j++) {
+            const d = distUpTo(a, j * stride, Math.max(worst[i], worst[j]));
+            if (d < worst[i]) offer(i, d, j);
+            if (d < worst[j]) offer(j, d, i);
+          }
+        } else {
+          for (let j = i + 1; j < n; j++) {
+            const d = dist(a, j * stride);
+            if (d < worst[i]) offer(i, d, j);
+            if (d < worst[j]) offer(j, d, i);
+          }
         }
       } else {
         for (let j = 0; j < n; j++) {
-          const d = dist(a, j * stride);
+          const d = wide ? distUpTo(a, j * stride, worst[i]) : dist(a, j * stride);
           if (d < worst[i]) offer(i, d, j);
         }
       }

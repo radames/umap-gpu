@@ -15,8 +15,14 @@ export interface DescentPlan {
   leaf: number;
   trees: number;
   rounds: number;
-  // For each tree: a permutation of the rows, then each row's leaf offset.
+  /**
+   * For each tree: a permutation of the rows, then each row's leaf offset.
+   * With `trees` 0 (`refinementPlan`): the starting lists instead, row-major
+   * `n × width`, distinct ids with the row itself first.
+   */
   forest: Uint32Array;
+  /** Varies the random candidates of a refinement. */
+  salt: number;
 }
 
 /**
@@ -99,11 +105,132 @@ export async function descentPlan(
       }
     }
   }
-  return { n, width, leaf, trees, rounds, forest };
+  return { n, width, leaf, trees, rounds, forest, salt: 0 };
+}
+
+/** Random candidates per row and round of a refinement; as in the shader. */
+const ESCAPES = 4;
+
+/** The `i`-th random candidate of row `q`; as `escape_id` in the shader. */
+function escapeId(q: number, i: number, round: number, salt: number, n: number): number {
+  let x = Math.imul(q, 0x9e3779b1) ^ (salt + Math.imul(round * ESCAPES + i, 0x85ebca6b));
+  x = Math.imul(x ^ (x >>> 15), 0xc2b2ae35);
+  x = Math.imul(x ^ (x >>> 13), 0x27d4eb2f);
+  return ((x ^ (x >>> 16)) >>> 0) % n;
+}
+
+/** Salt of the random candidates of a refinement. @internal */
+export function refinementSalt(seed: number): number {
+  return Math.floor(makeRng(seed)() * 2 ** 32);
+}
+
+/**
+ * A descent that starts from existing lists of the same points instead of a
+ * forest: round 0 recomputes their distances, then each of `rounds` rounds
+ * expands neighbors of neighbors, plus a few random candidates. With 0 rounds
+ * the neighbors stay the same and are only sorted by their new distances.
+ *
+ * `lists` is row-major `n × listWidth`, each row starting with itself. Rows
+ * wider than `width` are cut; narrower ones are completed with random ids.
+ * @internal
+ */
+export function refinementPlan(
+  lists: Int32Array,
+  listWidth: number,
+  n: number,
+  width: number,
+  rounds: number,
+  seed: number
+): DescentPlan {
+  const salt = refinementSalt(seed);
+  const forest = new Uint32Array(n * width);
+  const kept = Math.min(width, listWidth);
+  for (let q = 0; q < n; q++) {
+    const base = q * width;
+    for (let c = 0; c < kept; c++) forest[base + c] = lists[q * listWidth + c];
+    for (let c = kept; c < width; c++) {
+      let id = escapeId(q, c, 0, salt, n);
+      for (let i = 0; i < c; i++) {
+        if (forest[base + i] !== id) continue;
+        id = (id + 1) % n;
+        i = -1;
+      }
+      forest[base + c] = id;
+    }
+  }
+  return { n, width, leaf: 0, trees: 0, rounds, forest, salt };
 }
 
 const INDEX = 0x7fffffff;
 const NEW = 0x80000000;
+
+// Both kernels add four interleaved sums in the order of `cpuKnn`, so the two
+// CPU searches return the same distance for a pair. Terms are non-negative: a
+// partial sum above `limit` proves the distance is too, and is returned as is.
+const CHECK = 32;
+
+type Distance = (x: Float32Array, a: number, b: number, dim: number, limit: number) => number;
+
+const sqEuclidean: Distance = (x, a, b, dim, limit) => {
+  const end = a + dim;
+  const blocks = end - (dim & 3);
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
+  while (a < blocks) {
+    const stop = Math.min(blocks, a + CHECK);
+    for (; a < stop; a += 4, b += 4) {
+      const d0 = x[a] - x[b];
+      const d1 = x[a + 1] - x[b + 1];
+      const d2 = x[a + 2] - x[b + 2];
+      const d3 = x[a + 3] - x[b + 3];
+      s0 += d0 * d0;
+      s1 += d1 * d1;
+      s2 += d2 * d2;
+      s3 += d3 * d3;
+    }
+    const partial = s0 + s1 + (s2 + s3);
+    if (partial > limit) return partial;
+  }
+  if (a < end) {
+    const d0 = x[a] - x[b];
+    s0 += d0 * d0;
+  }
+  if (a + 1 < end) {
+    const d1 = x[a + 1] - x[b + 1];
+    s1 += d1 * d1;
+  }
+  if (a + 2 < end) {
+    const d2 = x[a + 2] - x[b + 2];
+    s2 += d2 * d2;
+  }
+  return s0 + s1 + (s2 + s3);
+};
+
+const manhattan: Distance = (x, a, b, dim, limit) => {
+  const end = a + dim;
+  const blocks = end - (dim & 3);
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
+  while (a < blocks) {
+    const stop = Math.min(blocks, a + CHECK);
+    for (; a < stop; a += 4, b += 4) {
+      s0 += Math.abs(x[a] - x[b]);
+      s1 += Math.abs(x[a + 1] - x[b + 1]);
+      s2 += Math.abs(x[a + 2] - x[b + 2]);
+      s3 += Math.abs(x[a + 3] - x[b + 3]);
+    }
+    const partial = s0 + s1 + (s2 + s3);
+    if (partial > limit) return partial;
+  }
+  if (a < end) s0 += Math.abs(x[a] - x[b]);
+  if (a + 1 < end) s1 += Math.abs(x[a + 1] - x[b + 1]);
+  if (a + 2 < end) s2 += Math.abs(x[a + 2] - x[b + 2]);
+  return s0 + s1 + (s2 + s3);
+};
 
 /** CPU counterpart of the GPU descent kernel. @internal */
 export async function cpuDescent(
@@ -114,11 +241,13 @@ export async function cpuDescent(
   plan: DescentPlan,
   checkpoint: () => Promise<void>
 ) {
-  const { n, width, leaf, trees, forest, rounds } = plan;
+  const { n, width, leaf, trees, forest, rounds, salt } = plan;
   let prev = new Int32Array(n * width);
   let next = new Int32Array(n * width);
   const dists = new Float64Array(n * width).fill(Infinity);
   const seen = new Int32Array(n).fill(-1);
+  const candidates = new Int32Array(Math.min(n, Math.max(trees * leaf, width * width + ESCAPES)));
+  const distance = kernel === 'manhattan' ? manhattan : sqEuclidean;
   let deadline = performance.now() + 32;
   for (let r = 0; r <= rounds; r++) {
     let changes = 0;
@@ -136,21 +265,47 @@ export async function cpuDescent(
           seen[id] = stamp;
         }
       }
-      const offer = (j: number) => {
-        if (seen[j] === stamp) return;
-        seen[j] = stamp;
-        const a = q * dim;
-        const b = j * dim;
-        let d = 0;
-        if (kernel === 'manhattan') {
-          for (let c = 0; c < dim; c++) d += Math.abs(train[a + c] - train[b + c]);
-        } else {
-          for (let c = 0; c < dim; c++) {
-            const delta = train[a + c] - train[b + c];
-            d += delta * delta;
+      // Collect the row's distinct candidates, then compute their distances.
+      let count = 0;
+      if (r === 0 && trees === 0) {
+        for (let i = base + 1; i <= last; i++) candidates[count++] = forest[i];
+      } else if (r === 0) {
+        for (let t = 0; t < trees; t++) {
+          const offset = 2 * t * n + forest[(2 * t + 1) * n + q];
+          for (let j = offset; j < offset + leaf; j++) {
+            const id = forest[j];
+            if (seen[id] === stamp) continue;
+            seen[id] = stamp;
+            candidates[count++] = id;
           }
         }
-        if (d > dists[last] || (d === dists[last] && j >= (next[last] & INDEX))) return;
+      } else {
+        for (let i = base + 1; i <= last; i++) {
+          const hop = prev[i];
+          const row = (hop & INDEX) * width;
+          for (let j = row + 1; j < row + width; j++) {
+            const candidate = prev[j];
+            if ((hop | candidate) >= 0) continue;
+            const id = candidate & INDEX;
+            if (seen[id] === stamp) continue;
+            seen[id] = stamp;
+            candidates[count++] = id;
+          }
+        }
+        if (trees === 0) {
+          for (let i = 0; i < ESCAPES; i++) {
+            const id = escapeId(q, i, r, salt, n);
+            if (seen[id] === stamp) continue;
+            seen[id] = stamp;
+            candidates[count++] = id;
+          }
+        }
+      }
+      for (let c = 0; c < count; c++) {
+        const j = candidates[c];
+        const worst = dists[last];
+        const d = distance(train, q * dim, j * dim, dim, worst);
+        if (d > worst || (d === worst && j >= (next[last] & INDEX))) continue;
         let p = last;
         while (p > base + 1) {
           if (dists[p - 1] < d || (dists[p - 1] === d && (next[p - 1] & INDEX) < j)) break;
@@ -161,21 +316,6 @@ export async function cpuDescent(
         next[p] = j | NEW;
         dists[p] = d;
         changes++;
-      };
-      if (r === 0) {
-        for (let t = 0; t < trees; t++) {
-          const offset = 2 * t * n + forest[(2 * t + 1) * n + q];
-          for (let j = 0; j < leaf; j++) offer(forest[offset + j]);
-        }
-      } else {
-        for (let i = base + 1; i <= last; i++) {
-          const hop = prev[i];
-          const row = (hop & INDEX) * width;
-          for (let j = row + 1; j < row + width; j++) {
-            const candidate = prev[j];
-            if ((hop | candidate) < 0) offer(candidate & INDEX);
-          }
-        }
       }
       if ((q & 63) === 0 && performance.now() >= deadline) {
         await checkpoint();
@@ -183,7 +323,8 @@ export async function cpuDescent(
       }
     }
     [prev, next] = [next, prev];
-    if (changes === 0) break;
+    // A refinement still has random candidates to try, as on the GPU.
+    if (changes === 0 && trees > 0) break;
   }
   const indices = new Int32Array(n * k);
   const raw = new Float64Array(n * k);

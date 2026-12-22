@@ -1,7 +1,67 @@
-import { runGpuBatches, dispatchKnn, rowsPerDispatch, type CreateBuffer } from './batches.js';
+import {
+  dispatchKnn,
+  MAX_DISPATCH_WORK,
+  MAX_QUEUED_WORK,
+  rowsPerDispatch,
+  runGpuBatches,
+  uploadStorage,
+  type CreateBuffer,
+} from './batches.js';
 import { getKnnPipeline } from './device.js';
 import type { DescentPlan } from '../nn-descent.js';
 import type { KnnKernel } from '../metric.js';
+
+/**
+ * Smallest row, in blocks of 16 floats, searched with the shader's `WIDE`
+ * loops. Below 256 dimensions, tracking the candidates already seen can cost
+ * more than the repeated distances it saves.
+ */
+const WIDE_MIN_STRIDE = 16;
+
+/**
+ * Copy the first `k` columns of `n × width` lists on the GPU into `indices` and
+ * `distances`, without the "new link" flags of the search.
+ *
+ * @internal
+ */
+export function* readLists(
+  device: GPUDevice,
+  create: CreateBuffer,
+  from: { ids: GPUBuffer; distances: GPUBuffer; n: number; width: number },
+  k: number,
+  indices: Uint32Array | Int32Array,
+  dists: Float32Array
+): Generator<Promise<unknown>, void> {
+  const { n, width } = from;
+  const { COPY_DST, MAP_READ } = GPUBufferUsage;
+  // Bound staging memory even when width is larger than the requested k.
+  const bytesPerRow = width * 4;
+  const chunk = Math.min(n, Math.max(1, Math.floor((16 << 20) / bytesPerRow)));
+  const indicesRead = create(chunk * bytesPerRow, MAP_READ | COPY_DST);
+  const distancesRead = create(chunk * bytesPerRow, MAP_READ | COPY_DST);
+  for (let offset = 0; offset < n; offset += chunk) {
+    const count = Math.min(chunk, n - offset);
+    const bytes = count * bytesPerRow;
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(from.ids, offset * bytesPerRow, indicesRead, 0, bytes);
+    encoder.copyBufferToBuffer(from.distances, offset * bytesPerRow, distancesRead, 0, bytes);
+    device.queue.submit([encoder.finish()]);
+    yield Promise.all([
+      indicesRead.mapAsync(GPUMapMode.READ, 0, bytes),
+      distancesRead.mapAsync(GPUMapMode.READ, 0, bytes),
+    ]);
+    const ids = new Uint32Array(indicesRead.getMappedRange(0, bytes));
+    const values = new Float32Array(distancesRead.getMappedRange(0, bytes));
+    for (let i = 0; i < count; i++) {
+      for (let j = 0; j < k; j++) {
+        indices[(offset + i) * k + j] = ids[i * width + j] & 0x7fffffff;
+        dists[(offset + i) * k + j] = values[i * width + j];
+      }
+    }
+    indicesRead.unmap();
+    distancesRead.unmap();
+  }
+}
 
 /** @internal */
 export async function gpuDescent(
@@ -14,7 +74,55 @@ export async function gpuDescent(
   signal?: AbortSignal,
   bufferLimit = Infinity
 ) {
-  const { n, width, leaf, trees, forest, rounds } = plan;
+  const { n, width } = plan;
+  const batches = await descent(device, train, dim, kernel, plan, signal, bufferLimit);
+  const indices = new Uint32Array(n * k);
+  const dists = new Float32Array(n * k);
+  await runGpuBatches(
+    device,
+    function* (create) {
+      const [ids, distances] = yield* batches(create);
+      yield* readLists(device, create, { ids, distances, n, width }, k, indices, dists);
+    },
+    signal
+  );
+  return { indices, dists };
+}
+
+/**
+ * `gpuDescent` that leaves its `n × plan.width` lists on the GPU, for the
+ * caller to destroy: ids, possibly with the "new link" flag, and raw values of
+ * the kernel. `plan.forest` may be such an id buffer of an earlier call.
+ *
+ * @internal
+ */
+export async function gpuDescentLists(
+  device: GPUDevice,
+  train: Float32Array,
+  dim: number,
+  kernel: KnnKernel,
+  plan: ResidentPlan,
+  signal?: AbortSignal
+): Promise<{ ids: GPUBuffer; distances: GPUBuffer }> {
+  const batches = await descent(device, train, dim, kernel, plan, signal);
+  const [ids, distances] = await runGpuBatches(device, batches, signal);
+  return { ids, distances };
+}
+
+/** A plan whose starting lists may be on the GPU. @internal */
+export type ResidentPlan = Omit<DescentPlan, 'forest'> & { forest: Uint32Array | GPUBuffer };
+
+/** The dispatches of a descent; the generator returns its id and distance buffers. */
+async function descent(
+  device: GPUDevice,
+  train: Float32Array,
+  dim: number,
+  kernel: KnnKernel,
+  plan: ResidentPlan,
+  signal?: AbortSignal,
+  bufferLimit = Infinity
+) {
+  const { n, width, leaf, trees, forest, rounds, salt } = plan;
   const stride = Math.ceil(dim / 16);
   const rowBytes = stride * 64;
   const graphBytes = n * width * 4;
@@ -27,18 +135,23 @@ export async function gpuDescent(
   // Random access needs resident rows. WebGPU allows eight storage bindings,
   // four of which remain after the forest, index lists and distances.
   const rowsPerBuffer = Math.min(n, Math.floor(limit / rowBytes));
-  if (Math.max(graphBytes, forest.byteLength) > limit || n > 4 * rowsPerBuffer) {
+  if (
+    Math.max(graphBytes, forest instanceof Uint32Array ? forest.byteLength : 0) > limit ||
+    n > 4 * rowsPerBuffer
+  ) {
     throw new Error(`NN-descent exceeds this device's ${limit}-byte storage buffer limit`);
   }
-  const pipeline = await getKnnPipeline(device, kernel, rowsPerBuffer < n ? 'split' : 'descent');
+  const pipeline = await getKnnPipeline(
+    device,
+    kernel,
+    rowsPerBuffer < n ? 'split' : 'descent',
+    stride >= WIDE_MIN_STRIDE
+  );
   signal?.throwIfAborted();
-  const indices = new Uint32Array(n * k);
-  const dists = new Float32Array(n * k);
-  await runGpuBatches(device, batches, signal);
-  return { indices, dists };
+  return batches;
 
-  function* batches(create: CreateBuffer): Generator<Promise<unknown>, void> {
-    const { STORAGE, COPY_SRC, COPY_DST, UNIFORM, MAP_READ } = GPUBufferUsage;
+  function* batches(create: CreateBuffer): Generator<Promise<unknown>, GPUBuffer[]> {
+    const { STORAGE, COPY_SRC, COPY_DST, UNIFORM } = GPUBufferUsage;
     const pages: GPUBuffer[] = [];
     for (let start = 0; start < n; start += rowsPerBuffer) {
       const count = Math.min(rowsPerBuffer, n - start);
@@ -54,33 +167,31 @@ export async function gpuDescent(
     }
     // Reuse the first read-only binding for unused pages.
     while (pages.length < 4) pages.push(pages[0]);
-    const seeds = create(forest.byteLength, STORAGE, true);
-    new Uint32Array(seeds.getMappedRange()).set(forest);
-    seeds.unmap();
-    const lists = [create(graphBytes, STORAGE | COPY_SRC), create(graphBytes, STORAGE | COPY_SRC)];
+    const seeds = forest instanceof Uint32Array ? uploadStorage(create, forest) : forest;
+    // Round 0 reads no previous lists, so without other rounds one buffer is enough.
+    const lists = Array.from({ length: rounds > 0 ? 2 : 1 }, () =>
+      create(graphBytes, STORAGE | COPY_SRC)
+    );
     const distances = create(graphBytes, STORAGE | COPY_SRC);
-    const params = create(32, UNIFORM | COPY_DST);
+    const params = create(48, UNIFORM | COPY_DST);
     const groups = lists.map((output, i) =>
       device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
-        entries: [params, ...pages, seeds, lists[1 - i], output, distances].map(
+        entries: [params, ...pages, seeds, lists[1 - i] ?? seeds, output, distances].map(
           (buffer, binding) => ({ binding, resource: { buffer } })
         ),
       })
     );
-    // Bound the cost of a single dispatch even for wide embeddings.
     const maxGroups = device.limits.maxComputeWorkgroupsPerDimension;
-    const paramsData = new Uint32Array([n, stride, width, leaf, trees, 0, 0, rowsPerBuffer]);
+    const paramsData = new Uint32Array([n, stride, width, leaf, trees, 0, 0, rowsPerBuffer, salt]);
     let queued = 0;
     for (let round = 0; round <= rounds; round++) {
       paramsData[5] = round;
-      const candidates = round === 0 ? leaf * trees : width * width;
+      const candidates = round === 0 ? leaf * trees || width : width * width;
       const perRow = candidates * stride * 4;
-      const batch = rowsPerDispatch(maxGroups, 1e8 / perRow);
+      const batch = rowsPerDispatch(maxGroups, MAX_DISPATCH_WORK / perRow);
       for (let offset = 0; offset < n; offset += batch) {
-        // Chrome can lose the device if several seconds of dependent
-        // dispatches are queued together, even when each is short.
-        if (queued >= 8e8) {
+        if (queued >= MAX_QUEUED_WORK) {
           yield device.queue.onSubmittedWorkDone();
           queued = 0;
         }
@@ -91,32 +202,6 @@ export async function gpuDescent(
         dispatchKnn(device, pipeline, groups[round % 2], rows);
       }
     }
-    // Bound staging memory even when width is larger than the requested k.
-    const bytesPerRow = width * 4;
-    const chunk = Math.min(n, Math.max(1, Math.floor((16 << 20) / bytesPerRow)));
-    const indicesRead = create(chunk * bytesPerRow, MAP_READ | COPY_DST);
-    const distancesRead = create(chunk * bytesPerRow, MAP_READ | COPY_DST);
-    for (let offset = 0; offset < n; offset += chunk) {
-      const count = Math.min(chunk, n - offset);
-      const bytes = count * bytesPerRow;
-      const encoder = device.createCommandEncoder();
-      encoder.copyBufferToBuffer(lists[rounds % 2], offset * bytesPerRow, indicesRead, 0, bytes);
-      encoder.copyBufferToBuffer(distances, offset * bytesPerRow, distancesRead, 0, bytes);
-      device.queue.submit([encoder.finish()]);
-      yield Promise.all([
-        indicesRead.mapAsync(GPUMapMode.READ, 0, bytes),
-        distancesRead.mapAsync(GPUMapMode.READ, 0, bytes),
-      ]);
-      const ids = new Uint32Array(indicesRead.getMappedRange(0, bytes));
-      const values = new Float32Array(distancesRead.getMappedRange(0, bytes));
-      for (let i = 0; i < count; i++) {
-        for (let j = 0; j < k; j++) {
-          indices[(offset + i) * k + j] = ids[i * width + j] & 0x7fffffff;
-          dists[(offset + i) * k + j] = values[i * width + j];
-        }
-      }
-      indicesRead.unmap();
-      distancesRead.unmap();
-    }
+    return [lists[rounds % 2], distances];
   }
 }

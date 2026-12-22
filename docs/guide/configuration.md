@@ -19,6 +19,7 @@ interface UMAPOptions {
   setOpMixRatio?: number;
   init?: 'spectral' | 'random' | Float32Array;
   backend?: 'auto' | 'gpu' | 'cpu';
+  graphBackend?: 'cpu' | 'gpu';
   seed?: number;
   debug?: boolean;
 }
@@ -179,6 +180,36 @@ always optimizes on the CPU.
 
 The 512-point threshold is a heuristic. GPU setup and readback costs vary by browser and device. Set `backend` explicitly to choose a backend for your hardware.
 
+### `graphBackend`
+
+- **Type**: `'cpu' | 'gpu'`
+- **Default**: `'cpu'`
+
+Where the fuzzy graph is built when the SGD runs on the GPU. `'gpu'` builds it
+there and gives it to the optimizer without a copy through the CPU. Neighbor
+lists from `neighbors: 'refine'` or `'reuse'` also stay on the GPU between
+calls. It is meant for [re-fitting data that changes](#re-fitting-data-that-changes).
+
+The GPU graph has the same definition as the CPU's and supports every metric
+and every value of `setOpMixRatio`. Its weights are computed in float32: they
+differ from the CPU's by about 1e-5, and an edge that lies within that distance
+of the pruning threshold can be kept on one side and dropped on the other. The
+GPU also stores the edges in another order and draws other random numbers for
+the negative samples. A seeded sequence of calls still repeats exactly on the
+same device, but its embeddings are not those of `graphBackend: 'cpu'`.
+
+The CPU still builds the graph, with no warning, when:
+
+- the SGD runs on the CPU: `backend: 'cpu'`, no WebGPU, or fewer than 512 points
+  under `'auto'`;
+- a layout starts from the spectral initialization, which needs the graph on the
+  CPU. This is usually the first fit only;
+- `localConnectivity` is below 1e-5.
+
+If the GPU fails, `backend: 'auto'` continues on the CPU with a console warning
+and `'gpu'` rejects, leaving the previous model usable. After a device loss, the
+model searches the neighbors again in its copy of the data.
+
 ## Nearest neighbors
 
 ### Approximate training search
@@ -195,12 +226,53 @@ The cost is `O(n² · dim)`.
 
 ### Running large fits
 
-Prefer a flat `Float32Array` and leave `maxNeighbors` unset unless you plan to reuse a wider search. The fitted model keeps a copy of the training data, neighbor lists and fuzzy graph for updates. Call `dispose()` to retain just the embedding. Graph construction and spectral initialization run synchronously on the host. Use a Web Worker for large interactive workloads. Random initialization avoids the eigensolver at the cost of different starting positions.
+Prefer a flat `Float32Array` and leave `maxNeighbors` unset unless you plan to reuse a wider search. The fitted model keeps a copy of the training data, neighbor lists and fuzzy graph for updates. Call `dispose()` to retain just the embedding. Graph construction runs synchronously on the host, unless [`graphBackend`](#graphbackend) moves it to the GPU. Spectral initialization also runs on the host but yields to the event loop as it goes. Use a Web Worker for large interactive workloads. Random initialization avoids the eigensolver at the cost of different starting positions.
 
 If allocation fails or a row exceeds device limits, `backend: 'auto'` falls back to CPU and `'gpu'` rejects.
 Values whose squared (or, for `'manhattan'`, absolute) distances would
 overflow float32 are handled the same way; cosine and correlation search unit
 vectors, which cannot overflow.
+
+### Re-fitting data that changes
+
+A model can follow data that drifts, such as features computed from each frame of a video. Pass the same items in the same order, and start from what the model already has:
+
+```ts
+const umap = new UMAP({ nEpochs: 30, learningRate: 0.2 });
+
+async function onFrame(features: Float32Array) {
+  // The first call has nothing to start from: it searches and uses `init`.
+  await umap.initializeFit({ data: features, dim }, { neighbors: 'refine', init: 'previous' });
+  while (!umap.isFinished) await umap.step(10);
+  draw(await umap.getEmbedding());
+}
+```
+
+`init: 'previous'` continues from the current positions as they are. An array `init` is rescaled to `[0, 10]` on every fit, which undoes part of the previous layout. Both can be combined: an array given to the constructor places the first fit, and `'previous'` takes over afterwards. If the number of points changes, the array no longer fits and the call throws, so set another `init` first.
+
+`neighbors` chooses how the lists are updated:
+
+- `'search'` (default) ignores the previous lists.
+- `'refine'` recomputes the distances of the previous lists on the new data, then runs `refineRounds` rounds of NN-descent from them. It keeps a third more neighbors than `nNeighbors` for the next call, or `maxNeighbors` if that is larger. More rounds and a larger `maxNeighbors` both find more of the true neighbors.
+- `'reuse'` keeps the same neighbors with updated distances. It is the cheapest and goes stale quickly: true neighbors that were not in the list are never found.
+
+`'refine'` and `'reuse'` search instead when the number of points, the dimensions or the `metric` changed, or when `nNeighbors` or `maxNeighbors` has grown beyond the cached lists. Both follow `backend` and take precedence over `knnAlgorithm`.
+
+How many true neighbors are kept depends on how far the data moves between calls, and is lower in few dimensions, where neighborhoods change faster. Call without `neighbors` from time to time, or when the data jumps.
+
+A refined fit depends on the calls before it and does not equal a fresh fit of the same data. With a `seed`, the same sequence of calls gives the same result.
+
+#### Keeping the re-fit on the GPU
+
+Once the neighbors are refined instead of searched, most of the time goes to building the graph on the CPU and uploading it. [`graphBackend: 'gpu'`](#graphbackend) avoids both:
+
+```ts
+const umap = new UMAP({ nEpochs: 30, learningRate: 0.2, graphBackend: 'gpu' });
+```
+
+This makes re-fits of large data several times faster, with embeddings of similar quality. The gain depends on the GPU and browser.
+
+Between calls the model holds the lists and the graph in GPU memory, and a re-fit needs room for the old and the new ones together. They are copied to the CPU only when something there needs them, such as a spectral start or a switch to a CPU backend. Call `dispose()` when you are done with the model, since the garbage collector may take long to free GPU memory.
 
 ## Advanced Options
 
@@ -247,7 +319,7 @@ How the two directed neighbor graphs (i → j and j → i) are combined: `1` is 
 on them: layout options (`minDist`, `spread`, `learningRate`,
 `repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`,
 `backend`, `init`) re-run the layout; `nNeighbors` (up to `maxNeighbors`),
-`localConnectivity` and `setOpMixRatio` also rebuild the fuzzy graph from the
+`localConnectivity`, `setOpMixRatio` and `graphBackend` also rebuild the fuzzy graph from the
 cached k-NN; a larger `nNeighbors`, a different `metric` or a different `knnAlgorithm` searches again. Changing `seed` also invalidates approximate neighbors. See
 [`setParams()`](/guide/api#setparams-opts).
 

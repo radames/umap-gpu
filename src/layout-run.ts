@@ -1,7 +1,8 @@
 import { CpuSgdRun } from './fallback/cpu-sgd.js';
 import { GPUSgd } from './gpu/sgd.js';
 import type { GPUSgdRun, SGDParams } from './gpu/sgd.js';
-import { isWebGPUAvailable, gpuFailure } from './gpu/device.js';
+import { fallBackToCpu, isWebGPUAvailable } from './gpu/device.js';
+import type { GpuEdges, GpuGraph } from './gpu/fuzzy-graph.js';
 import type { FuzzyGraph } from './fuzzy-set.js';
 
 /**
@@ -29,11 +30,27 @@ export function resolveBackend(backend: UMAPBackend, n: number): 'gpu' | 'cpu' {
   return isWebGPUAvailable() && n >= AUTO_GPU_MIN_POINTS ? 'gpu' : 'cpu';
 }
 
-/** Everything a layout run needs. @internal */
-export interface LayoutRunConfig {
-  /** Pruned symmetric graph. */
+/** The edges of a layout run and how often each is sampled. @internal */
+export interface EdgeSchedule {
+  /** Pruned graph, symmetric to the bit. */
   graph: FuzzyGraph;
   epochsPerSample: Float64Array;
+}
+
+/** Everything a layout run needs. @internal */
+export type LayoutRunConfig = LayoutRunOptions & (EdgeSchedule | GpuSchedule);
+
+/** Edges on the GPU, for a run there. @internal */
+interface GpuSchedule {
+  /** Unpruned graph with at least one edge; must outlive the run. */
+  gpuGraph: GpuGraph;
+  /** Prune the edges with less than `1 / pruneEpochs` of the largest weight. */
+  pruneEpochs: number;
+  /** The same edges for the CPU, called only if the GPU fails. */
+  cpuEdges: () => Promise<EdgeSchedule>;
+}
+
+interface LayoutRunOptions {
   /** Starting positions; copied, never mutated. */
   initial: Float32Array;
   nVertices: number;
@@ -73,7 +90,7 @@ export class LayoutRun {
     const run = new LayoutRun(config.nEpochs);
     const initial = config.initial.slice();
     // Nothing to optimize: no need for the GPU (nor its per-edge seeds).
-    const empty = config.nEpochs === 0 || config.graph.rows.length === 0;
+    const empty = config.nEpochs === 0 || ('graph' in config && config.graph.rows.length === 0);
     if (!empty && resolveBackend(config.backend, config.nVertices) === 'gpu') {
       try {
         if (config.backend === 'gpu' && !isWebGPUAvailable()) {
@@ -81,27 +98,14 @@ export class LayoutRun {
         }
         const sgd = new GPUSgd();
         await sgd.init();
-        run.gpu = await sgd.begin(
-          initial,
-          config.graph.rows,
-          config.graph.cols,
-          config.epochsPerSample,
-          config.nVertices,
-          config.nComponents,
-          config.nEpochs,
-          config.params,
-          config.rng
-        );
+        run.gpu = await LayoutRun.beginGpu(sgd, config, initial);
         run.activeBackend = 'gpu';
         if (config.backend === 'auto') run.fallback = { ...config, initial };
       } catch (err) {
-        if (config.backend === 'gpu') {
-          throw gpuFailure(err);
-        }
-        console.warn('WebGPU SGD failed, falling back to CPU:', err);
+        fallBackToCpu(err, config.backend, 'SGD');
       }
     }
-    if (!run.gpu) run.cpu = LayoutRun.makeCpuRun(config, initial);
+    if (!run.gpu) run.cpu = await LayoutRun.makeCpuRun(config, initial);
     return run;
   }
 
@@ -138,7 +142,7 @@ export class LayoutRun {
       try {
         return await this.gpu.runEpochs(count);
       } catch (err) {
-        this.recover(err);
+        await this.recover(err);
       }
     }
     return this.cpu!.runEpochs(count, onEpoch);
@@ -154,7 +158,7 @@ export class LayoutRun {
       try {
         return await this.gpu.read();
       } catch (err) {
-        this.recover(err);
+        await this.recover(err);
       }
     }
     return this.cpu!.headEmbedding.slice();
@@ -171,20 +175,69 @@ export class LayoutRun {
     this.fallback = null;
   }
 
-  private recover(err: unknown): void {
+  private async recover(err: unknown): Promise<void> {
     if (this.ended || !this.fallback || !this.gpu) throw err;
     console.warn('WebGPU SGD failed mid-run, continuing on the CPU:', err);
+    const { fallback } = this;
     const done = this.gpu.epoch;
+    const cpu = await LayoutRun.makeCpuRun(fallback, fallback.initial);
+    // end() may have been called while the edges were computed.
+    this.assertLive(true);
     this.gpu.end();
     this.gpu = null;
-    this.cpu = LayoutRun.makeCpuRun(this.fallback, this.fallback.initial);
+    this.cpu = cpu;
     this.activeBackend = 'cpu';
     this.fallback = null;
     this.cpu.runEpochs(done);
   }
 
-  private static makeCpuRun(config: LayoutRunConfig, embedding: Float32Array): CpuSgdRun {
-    const { graph, epochsPerSample, nVertices, nComponents, nEpochs, params, rng } = config;
+  private static async beginGpu(
+    sgd: GPUSgd,
+    config: LayoutRunConfig,
+    initial: Float32Array
+  ): Promise<GPUSgdRun> {
+    const { nVertices, nComponents, nEpochs, params, rng } = config;
+    let head: Uint32Array = new Uint32Array(0);
+    let tail = head;
+    let epochsPerSample: Float64Array = new Float64Array(0);
+    let edges: GpuEdges | undefined;
+    if ('graph' in config) {
+      ({ rows: head, cols: tail } = config.graph);
+      epochsPerSample = config.epochsPerSample;
+    } else {
+      edges = await config.gpuGraph.schedule(
+        nEpochs,
+        config.pruneEpochs,
+        params.negativeSampleRate,
+        Math.floor(rng() * 2 ** 32)
+      );
+    }
+    try {
+      return await sgd.begin(
+        initial,
+        head,
+        tail,
+        epochsPerSample,
+        nVertices,
+        nComponents,
+        nEpochs,
+        params,
+        rng,
+        edges,
+        true
+      );
+    } catch (err) {
+      for (const buffer of edges?.owned ?? []) buffer.destroy();
+      throw err;
+    }
+  }
+
+  private static async makeCpuRun(
+    config: LayoutRunConfig,
+    embedding: Float32Array
+  ): Promise<CpuSgdRun> {
+    const { nVertices, nComponents, nEpochs, params, rng } = config;
+    const { graph, epochsPerSample } = 'graph' in config ? config : await config.cpuEdges();
     return new CpuSgdRun(
       embedding,
       embedding,

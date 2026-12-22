@@ -54,7 +54,41 @@ function entryCount(matrix: Matrix): number {
   return count;
 }
 
+/** Per-point sigma and rho, the output of `smoothKnnDist`. @internal */
+export interface SmoothedKnn {
+  sigmas: Float32Array;
+  rhos: Float32Array;
+}
+
+/** The first `k` columns of flat k-NN results, as matrices. */
+function knnMatrices(lists: KnnLists, k: number) {
+  const shape = { length: lists.nRows, width: k, stride: lists.k };
+  return {
+    indices: { ...shape, data: lists.indices },
+    distances: { ...shape, data: lists.distances },
+  };
+}
+
+/**
+ * Sigma and rho of a training graph, for the `smoothed` option of
+ * `computeFuzzyGraphFromKnn`.
+ *
+ * @internal
+ */
+export function smoothTrainingKnn(
+  lists: KnnLists,
+  k: number,
+  localConnectivity: number,
+  disconnectionDistance = Infinity
+): SmoothedKnn {
+  const { distances } = knnMatrices(lists, k);
+  return smoothKnnDist(distances, k, localConnectivity, 64, 1, disconnectionDistance);
+}
+
 /** Build a graph directly from flat k-NN results without retaining per-point views.
+ * `smoothed` skips the bandwidth search of a training graph: pass what
+ * `smoothTrainingKnn` returned for the same lists, `k`, `localConnectivity`
+ * and `disconnectionDistance`.
  * @internal
  */
 export function computeFuzzyGraphFromKnn(
@@ -65,16 +99,16 @@ export function computeFuzzyGraphFromKnn(
     setOpMixRatio,
     disconnectionDistance,
     bipartite,
+    smoothed,
   }: {
     localConnectivity: number;
     setOpMixRatio?: number;
     disconnectionDistance?: number;
     bipartite?: boolean;
+    smoothed?: SmoothedKnn;
   }
 ): FuzzyGraph {
-  const shape = { length: lists.nRows, width: k, stride: lists.k };
-  const indices = { ...shape, data: lists.indices };
-  const distances = { ...shape, data: lists.distances };
+  const { indices, distances } = knnMatrices(lists, k);
   return bipartite
     ? computeTransformFuzzyWeights(indices, distances, k, localConnectivity, disconnectionDistance)
     : computeFuzzySimplicialSet(
@@ -83,7 +117,8 @@ export function computeFuzzyGraphFromKnn(
         k,
         setOpMixRatio,
         localConnectivity,
-        disconnectionDistance
+        disconnectionDistance,
+        smoothed
       );
 }
 
@@ -102,6 +137,7 @@ export function computeFuzzyGraphFromKnn(
  * @param setOpMixRatio - 1 = fuzzy union (default), 0 = fuzzy intersection.
  * @param localConnectivity - Number of nearest neighbors assumed fully connected.
  * @param disconnectionDistance - Omit neighbors at or beyond this distance.
+ * @param smoothed - Sigmas and rhos already computed from the arguments above.
  */
 export function computeFuzzySimplicialSet(
   knnIndices: Matrix,
@@ -109,17 +145,18 @@ export function computeFuzzySimplicialSet(
   nNeighbors: number,
   setOpMixRatio = 1.0,
   localConnectivity = 1.0,
-  disconnectionDistance = Infinity
-): FuzzyGraph {
-  const n = knnIndices.length;
-  const { sigmas, rhos } = smoothKnnDist(
+  disconnectionDistance = Infinity,
+  smoothed: SmoothedKnn = smoothKnnDist(
     knnDistances,
     nNeighbors,
     localConnectivity,
     64,
     1,
     disconnectionDistance
-  );
+  )
+): FuzzyGraph {
+  const n = knnIndices.length;
+  const { sigmas, rhos } = smoothed;
   const transpose = transposedMemberships(
     knnIndices,
     knnDistances,
@@ -193,7 +230,7 @@ export function smoothKnnDist(
   nIter = 64,
   bandwidth = 1.0,
   disconnectionDistance = Infinity
-): { sigmas: Float32Array; rhos: Float32Array } {
+): SmoothedKnn {
   const n = knnDistances.length;
   const sigmas = new Float32Array(n);
   const rhos = new Float32Array(n);

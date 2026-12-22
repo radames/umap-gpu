@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { alphaSchedule, cpuSgd } from '../fallback/cpu-sgd';
+import { CpuSgdRun, alphaSchedule, cpuSgd, makeCurve, tablePow } from '../fallback/cpu-sgd';
+import { makeRng } from '../rng';
 import { computeEpochsPerSample, findAB } from '../umap';
 import type { FuzzyGraph } from '../fuzzy-set';
 
@@ -132,6 +133,82 @@ describe('cpuSgd', () => {
       seen.push(e);
     });
     expect(seen).toEqual([0, 1, 2, 3]);
+  });
+});
+
+describe('two-dimensional layouts', () => {
+  const params = findAB(0.1, 1.0);
+  const n = 40;
+  const rng = makeRng(8);
+  const nEdges = 300;
+  const rows = Uint32Array.from({ length: nEdges }, () => Math.floor(rng() * n));
+  const cols = Uint32Array.from({ length: nEdges }, () => Math.floor(rng() * n));
+  const vals = Float32Array.from({ length: nEdges }, () => rng());
+  const eps = computeEpochsPerSample(vals, 60);
+
+  /** The same 2D layout run with a third coordinate that is 0 everywhere. */
+  function run(dim: 2 | 3, start: Float32Array, train: Float32Array | null): Float32Array {
+    const pad = (xy: Float32Array) =>
+      dim === 2
+        ? xy.slice()
+        : Float32Array.from({ length: n * 3 }, (_, i) =>
+            i % 3 === 2 ? 0 : xy[((i / 3) | 0) * 2 + (i % 3)]
+          );
+    const head = pad(start);
+    const tail = train ? pad(train) : head;
+    new CpuSgdRun(head, tail, rows, cols, eps, n, dim, 60, params, !train, makeRng(3)).runEpochs(
+      60
+    );
+    if (dim === 2) return head;
+    return Float32Array.from({ length: n * 2 }, (_, i) => head[(i >> 1) * 3 + (i & 1)]);
+  }
+
+  const box = (scale: number, seed: number) => {
+    const r = makeRng(seed);
+    return Float32Array.from({ length: n * 2 }, () => scale * r());
+  };
+
+  // 1e-21: squared distances are denormal or zero. 1e19: some overflow float32.
+  for (const scale of [10, 0.01, 1e-21, 1e19]) {
+    it(`match the general loop bit for bit (scale ${scale})`, () => {
+      const start = box(scale, 1);
+      start.copyWithin(2, 0, 2); // two coincident points
+      expect(Array.from(run(2, start, null))).toEqual(Array.from(run(3, start, null)));
+      const train = box(scale, 2);
+      expect(Array.from(run(2, start, train))).toEqual(Array.from(run(3, start, train)));
+    });
+  }
+});
+
+describe('tablePow', () => {
+  const float = new Float32Array(1);
+  const bits = new Uint32Array(float.buffer);
+  const fromBits = (u: number) => {
+    bits[0] = u;
+    return float[0];
+  };
+
+  it('agrees with Math.pow to 2e-15 over the normal float32 range', () => {
+    // findAB gives exponents from 0.32 to 1.93.
+    for (const b of [0.32, 0.79, findAB(0.1, 1).b, 1, 1.5, 1.93]) {
+      const curve = makeCurve(1, b, 1);
+      let worst = 0;
+      for (let field = 1; field < 255; field++) {
+        for (const mantissa of [0, 1, 2047, 2048, 4095, 4096, 0x2aaaaa, 0x555555, 0x7fffff]) {
+          const x = fromBits(((field << 23) | mantissa) >>> 0);
+          worst = Math.max(worst, Math.abs(tablePow(x, curve) / Math.pow(x, b) - 1));
+        }
+      }
+      expect(worst).toBeLessThan(2e-15);
+    }
+  });
+
+  it('leaves zero, denormal and non-finite values, and large exponents, to Math.pow', () => {
+    const curve = makeCurve(1, 0.9, 1);
+    for (const x of [0, fromBits(1), fromBits(0x7fffff), Infinity, NaN]) {
+      expect(tablePow(x, curve)).toBe(-1);
+    }
+    expect(tablePow(2, makeCurve(1, 9, 1))).toBe(-1);
   });
 });
 

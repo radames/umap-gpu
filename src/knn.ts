@@ -7,11 +7,25 @@
  * distances differ by about a float32 rounding error can swap places.
  */
 import { cpuKnn } from './fallback/cpu-knn.js';
-import { cpuDescent, descentPlan } from './nn-descent.js';
-import { gpuDescent } from './gpu/nn-descent.js';
+import {
+  cpuDescent,
+  descentPlan,
+  refinementPlan,
+  refinementSalt,
+  type DescentPlan,
+} from './nn-descent.js';
+import { gpuDescent, gpuDescentLists, type ResidentPlan } from './gpu/nn-descent.js';
+import { ResidentKnn } from './gpu/resident-knn.js';
 import { gpuKnn, packRows } from './gpu/knn.js';
-import { getGPUDevice, isWebGPUAvailable, gpuFailure } from './gpu/device.js';
-import { angularRows, isAngular, kernelOf, kernelToDistance, metricDistance } from './metric.js';
+import { fallBackToCpu, getGPUDevice, isWebGPUAvailable } from './gpu/device.js';
+import {
+  angularRows,
+  distanceConversion,
+  isAngular,
+  kernelOf,
+  kernelToDistance,
+  metricDistance,
+} from './metric.js';
 import type { UMAPMetric } from './metric.js';
 import type { UMAPBackend } from './layout-run.js';
 import { FLT_MAX, type VectorRows } from './input.js';
@@ -31,8 +45,15 @@ export interface KnnLists {
   k: number;
   /** Where the search ran. */
   backend: 'gpu' | 'cpu';
-  algorithm: 'exact' | 'nn-descent';
+  algorithm: ActiveKnnAlgorithm;
 }
+
+/**
+ * How a model's training neighbor lists were obtained: a search of the data
+ * (`'exact'`, `'nn-descent'`), or the previous model's lists on new data,
+ * improved (`'refined'`) or only re-measured (`'reused'`). See `RefitOptions`.
+ */
+export type ActiveKnnAlgorithm = 'exact' | 'nn-descent' | 'refined' | 'reused';
 
 /**
  * Smallest search, in multiply-adds, for which `backend: 'auto'` runs the
@@ -48,9 +69,27 @@ export function knnWork(nTrain: number, dim: number, nQueries: number | null): n
   return (nQueries === null ? (nTrain * (nTrain - 1)) / 2 : nQueries * nTrain) * dim;
 }
 
-/** Resolve `'auto'` for a search of `work` multiply-adds. @internal */
-export function resolveKnnBackend(backend: UMAPBackend, work: number): 'gpu' | 'cpu' {
+/**
+ * Fewest new points in `transform()` for which `backend: 'auto'` searches on
+ * the GPU, whose time barely depends on the number of queries.
+ *
+ * @internal
+ */
+export const AUTO_GPU_KNN_MIN_QUERIES = 48;
+
+/**
+ * Resolve `'auto'` for a search of `work` multiply-adds, over `nQueries` new
+ * points or (null) the training set itself.
+ *
+ * @internal
+ */
+export function resolveKnnBackend(
+  backend: UMAPBackend,
+  work: number,
+  nQueries: number | null = null
+): 'gpu' | 'cpu' {
   if (backend !== 'auto') return backend;
+  if (nQueries !== null && nQueries < AUTO_GPU_KNN_MIN_QUERIES) return 'cpu';
   return isWebGPUAvailable() && work >= AUTO_GPU_KNN_MIN_WORK ? 'gpu' : 'cpu';
 }
 
@@ -103,6 +142,12 @@ export interface KnnSearch {
   backend: UMAPBackend;
   algorithm?: KnnAlgorithm;
   seed?: number;
+  /**
+   * Training lists only: start from these lists of the same `n` points (at
+   * any width) instead of searching, and run `rounds` NN-descent rounds from
+   * them. 0 rounds keeps the neighbors and updates their distances and order.
+   */
+  start?: { lists: KnnLists; rounds: number };
   /** Default: `'euclidean'`. */
   metric?: UMAPMetric;
   /** Checked between blocks of rows on the CPU, and after a GPU search. */
@@ -163,6 +208,15 @@ function searchDistances(
   return out;
 }
 
+function refitAlgorithm(rounds: number): ActiveKnnAlgorithm {
+  return rounds > 0 ? 'refined' : 'reused';
+}
+
+/** The seed of a search. Draws one when the search has none. */
+function seedOf(search: { seed?: number }): number {
+  return search.seed ?? Math.floor(Math.random() * 2 ** 32);
+}
+
 /**
  * Training or query k-NN on the backend `search.backend` resolves to (see
  * `resolveKnnBackend`). `'gpu'` throws if WebGPU fails or the data does not
@@ -171,7 +225,7 @@ function searchDistances(
  * @internal
  */
 export async function computeKnn(search: KnnSearch): Promise<KnnLists> {
-  const { n, dim, k, queries, backend, signal } = search;
+  const { n, dim, k, queries, backend, signal, start } = search;
   const metric = search.metric ?? 'euclidean';
   const nQueries = queries ? queries.length / dim : null;
   const nRows = nQueries ?? n;
@@ -184,20 +238,19 @@ export async function computeKnn(search: KnnSearch): Promise<KnnLists> {
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     signal?.throwIfAborted();
   };
-  const selected = resolveKnnBackend(backend, knnWork(n, dim, nQueries));
+  const selected = resolveKnnBackend(backend, knnWork(n, dim, nQueries), nQueries);
   const approximate = !queries && useDescent(search.algorithm ?? 'exact', n, k, selected);
-  const algorithm = approximate ? 'nn-descent' : 'exact';
-  const prepared = approximate ? searchRows(search, metric, 1) : null;
-  const plan = prepared
-    ? await descentPlan(
-        prepared.train,
-        n,
-        prepared.dim,
-        k,
-        search.seed ?? Math.floor(Math.random() * 2 ** 32),
-        checkpoint
-      )
-    : null;
+  const prepared = start || approximate ? searchRows(search, metric, 1) : null;
+  let algorithm: ActiveKnnAlgorithm = 'exact';
+  let plan: DescentPlan | null = null;
+  if (start) {
+    const { lists, rounds } = start;
+    algorithm = refitAlgorithm(rounds);
+    plan = refinementPlan(lists.indices, lists.k, n, k, rounds, seedOf(search));
+  } else if (prepared) {
+    algorithm = 'nn-descent';
+    plan = await descentPlan(prepared.train, n, prepared.dim, k, seedOf(search), checkpoint);
+  }
 
   if (selected === 'gpu') {
     try {
@@ -224,11 +277,7 @@ export async function computeKnn(search: KnnSearch): Promise<KnnLists> {
         algorithm,
       };
     } catch (err) {
-      if (signal?.aborted) throw err;
-      if (backend === 'gpu') {
-        throw gpuFailure(err);
-      }
-      console.warn('WebGPU k-NN failed, falling back to CPU:', err);
+      fallBackToCpu(err, backend, 'k-NN', signal);
       if (!plan && !queries && search.algorithm === 'auto') {
         return computeKnn({ ...search, backend: 'cpu' });
       }
@@ -248,6 +297,47 @@ export async function computeKnn(search: KnnSearch): Promise<KnnLists> {
     backend: 'cpu',
     algorithm,
   };
+}
+
+/**
+ * `computeKnn` with a `start`, always on the GPU, leaving the refined lists
+ * there. The starting lists are used in place if they are on the GPU at the
+ * same width. Rejects if the GPU cannot do it.
+ *
+ * @internal
+ */
+export async function refineOnGpu(
+  search: Omit<KnnSearch, 'queries' | 'start' | 'algorithm' | 'backend'>,
+  start: { lists: KnnLists | ResidentKnn; rounds: number }
+): Promise<ResidentKnn> {
+  const { train, n, dim, k, signal } = search;
+  const metric = search.metric ?? 'euclidean';
+  const { lists, rounds } = start;
+  // Only what the distances need: the result must not hold the lists it
+  // started from, nor the signal.
+  const source: KnnSearch = { train, n, dim, k, metric, backend: 'gpu' };
+  const device = await searchDevice(source, metric);
+  const seed = seedOf(search);
+  let plan: ResidentPlan;
+  if (lists instanceof ResidentKnn && lists.usableOn(device) && lists.k === k) {
+    const salt = refinementSalt(seed);
+    plan = { n, width: k, leaf: 0, trees: 0, rounds, forest: lists.ids, salt };
+  } else {
+    const from = lists instanceof ResidentKnn ? await lists.read() : lists;
+    plan = refinementPlan(from.indices, from.k, n, k, rounds, seed);
+  }
+  const rows = searchRows(source, metric, 1);
+  const kept = await gpuDescentLists(device, rows.train, rows.dim, kernelOf(metric), plan, signal);
+  return new ResidentKnn(
+    device,
+    kept.ids,
+    kept.distances,
+    n,
+    k,
+    refitAlgorithm(rounds),
+    distanceConversion(metric),
+    (indices, raw) => searchDistances(source, metric, indices, raw)
+  );
 }
 
 async function searchDevice(search: KnnSearch, metric: UMAPMetric) {

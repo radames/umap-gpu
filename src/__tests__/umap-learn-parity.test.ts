@@ -203,9 +203,9 @@ function columnScale(ref: number[][]): number {
 }
 
 describe(`umap-learn ${fx.umapLearnVersion} parity: spectral layout`, () => {
-  it('disconnected graph (2 components): multi_component_layout matches up to sign', () => {
+  it('disconnected graph (2 components): multi_component_layout matches up to sign', async () => {
     const g = pruneGraph(computeFuzzySimplicialSet(fx.knnIndices, fx.knnDistances, k), fx.nEpochs);
-    const ours = spectralLayout(g, n, 2, makeRng(0), fx.data);
+    const ours = await spectralLayout(g, n, 2, makeRng(0), fx.data);
     // Component of each point: by the sign of the ±unit meta-layout offset in x.
     const groups = Int32Array.from(fx.spectralLayout, (r) => (r[0] > 0 ? 0 : 1));
     expect(new Set(groups).size).toBe(fx.graphComponents);
@@ -218,11 +218,11 @@ describe(`umap-learn ${fx.umapLearnVersion} parity: spectral layout`, () => {
     expect(err / columnScale(refCentered)).toBeLessThan(1e-3);
   });
 
-  it('connected graph with n > 200 (iterative eigensolver) matches ARPACK up to sign', () => {
+  it('connected graph with n > 200 (iterative eigensolver) matches ARPACK up to sign', async () => {
     const { data, layout } = fx.spectralLarge;
     const knn = exactKnn(data, k);
     const g = computeFuzzySimplicialSet(knn.indices, knn.distances, k);
-    const ours = spectralLayout(g, data.length, 2, makeRng(0), data);
+    const ours = await spectralLayout(g, data.length, 2, makeRng(0), data);
     const err = maxErrUpToSign(ours, layout, 2, new Int32Array(data.length));
     // ARPACK runs with tol = 1e-4; agree to a small fraction of the axis scale.
     expect(err / columnScale(layout)).toBeLessThan(1e-2);
@@ -230,7 +230,11 @@ describe(`umap-learn ${fx.umapLearnVersion} parity: spectral layout`, () => {
 });
 
 /** The fit() pipeline from a precomputed exact k-NN, on the CPU. */
-function cpuPipeline(data: number[][], nNeighbors: number, seed: number): Float32Array {
+async function cpuPipeline(
+  data: number[][],
+  nNeighbors: number,
+  seed: number
+): Promise<Float32Array> {
   const nEpochs = 500; // umap-learn's default for n <= 10,000
   const rng = makeRng(seed);
   const knn = exactKnn(data, nNeighbors);
@@ -238,7 +242,7 @@ function cpuPipeline(data: number[][], nNeighbors: number, seed: number): Float3
     computeFuzzySimplicialSet(knn.indices, knn.distances, nNeighbors),
     nEpochs
   );
-  const emb = spectralInit(graph, data.length, 2, rng, data);
+  const emb = await spectralInit(graph, data.length, 2, rng, data);
   const { a, b } = findAB(0.1, 1.0);
   return cpuSgd(
     emb,
@@ -254,15 +258,16 @@ function cpuPipeline(data: number[][], nNeighbors: number, seed: number): Float3
 }
 
 describe(`umap-learn ${fx.umapLearnVersion} parity: embedding quality (CPU)`, () => {
-  it('trustworthiness and k-NN preservation are on par with umap-learn', () => {
+  it('trustworthiness and k-NN preservation are on par with umap-learn', async () => {
     const kq = fx.qualityNNeighbors;
     const ref = fx.quality;
     const refT = ref.reduce((s, q) => s + q.trustworthiness, 0) / ref.length;
     const refP = ref.reduce((s, q) => s + q.knnPreservation, 0) / ref.length;
-    const ts = ref.map((q) => {
-      const emb = rowsOf(cpuPipeline(fx.data, kq, q.seed), 2);
-      return { t: trustworthiness(fx.data, emb, kq), p: knnPreservation(fx.data, emb, kq) };
-    });
+    const ts: { t: number; p: number }[] = [];
+    for (const q of ref) {
+      const emb = rowsOf(await cpuPipeline(fx.data, kq, q.seed), 2);
+      ts.push({ t: trustworthiness(fx.data, emb, kq), p: knnPreservation(fx.data, emb, kq) });
+    }
     const tsT = ts.reduce((s, q) => s + q.t, 0) / ts.length;
     const tsP = ts.reduce((s, q) => s + q.p, 0) / ts.length;
     console.log(
@@ -365,10 +370,10 @@ describe(`umap-learn ${fx.umapLearnVersion} parity: metrics`, () => {
   });
 
   for (const metric of ['euclidean', ...metrics] as const) {
-    it(`component_layout (${metric}) matches sklearn's SpectralEmbedding of the centroids`, () => {
+    it(`component_layout (${metric}) matches sklearn's SpectralEmbedding of the centroids`, async () => {
       const { data, layout } = fx.componentLayout.cases[metric];
       const labels = Int32Array.from(fx.componentLayout.labels);
-      const ours = componentLayout(data, layout.length, labels, 2, makeRng(0), metric);
+      const ours = await componentLayout(data, layout.length, labels, 2, makeRng(0), metric);
       // umap-learn averages float32 rows in float32 (numpy mean), the port in
       // float64: the centroids differ by float32 rounding, which the angular
       // distances amplify to a few 1e-6.

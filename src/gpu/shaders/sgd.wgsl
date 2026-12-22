@@ -9,6 +9,13 @@
 // atomically into a forces buffer; the apply-forces pass then adds
 // alpha * force to the embedding. This avoids write-write races between
 // threads.
+//
+// UMAP graphs are symmetric: (i, j) and (j, i) have the same weight, so they
+// fire in the same epoch, and their attraction forces are exact opposites
+// (float subtraction and the truncation in quantize are both sign-symmetric).
+// With params.symmetric set, an edge therefore adds its head's force twice,
+// once for the reverse edge, and skips the atomic adds on its tail. The sums
+// are the same integers either way.
 
 @group(0) @binding(0) var<storage, read>       epochs_per_sample : array<f32>;
 @group(0) @binding(1) var<storage, read>       head              : array<u32>;  // edge source
@@ -37,10 +44,7 @@ struct Params {
   gamma          : f32,   // repulsion strength
   negative_sample_rate : f32,
   alpha          : f32,
-}
-
-fn clip(v: f32) -> f32 {
-  return max(-4.0, min(4.0, v));
+  symmetric      : u32,   // 1 if every edge has its reverse, with the same schedule
 }
 
 // Simple xorshift RNG per thread
@@ -65,31 +69,57 @@ fn repulsion(dist_sq: f32) -> f32 {
          / ((0.001 + dist_sq) * (params.a * pow(dist_sq, params.b) + 1.0));
 }
 
-fn position2(i: u32) -> vec2f {
-  return vec2f(embedding[i * 2u], embedding[i * 2u + 1u]);
+fn quantize(gradient: f32) -> i32 {
+  return i32(clamp(gradient, -4.0, 4.0) * FORCE_SCALE);
 }
 
-fn quantize2(gradient: vec2f) -> vec2i {
-  return vec2i(clamp(gradient, vec2f(-4.0), vec2f(4.0)) * FORCE_SCALE);
-}
+// getSgdPipelines() prepends N_COMPONENTS as a constant, so the axis loops can
+// be unrolled. Samples are quantized before summing, so the integer sum does
+// not depend on how it is split into atomic adds. Axes past LOCAL_DIMS add to
+// the forces buffer directly, because a larger local array spills.
+const LOCAL_DIMS = min(N_COMPONENTS, 64u);
 
-// In 2D the head's position and force fit in registers. Quantize each
-// sample before summing, so we preserve the generic path's integer sum
-// while paying just four atomic adds per edge regardless of sample count.
-fn update2(i: u32, j: u32, n_neg: u32, seed: u32) {
-  let pos = position2(i);
-  let delta = pos - position2(j);
-  var force = quantize2(attraction(dot(delta, delta)) * delta);
-  atomicAdd(&forces[j * 2u], -force.x);
-  atomicAdd(&forces[j * 2u + 1u], -force.y);
+fn update(i: u32, j: u32, n_neg: u32, seed: u32) {
+  let head_at = i * N_COMPONENTS;
+  let tail_at = j * N_COMPONENTS;
+  let symmetric = params.symmetric != 0u;
+  var force : array<i32, LOCAL_DIMS>;
+
+  // --- Attraction (both endpoints: umap-learn's move_other=True) ---
+  var dist_sq = 0.0;
+  for (var d = 0u; d < N_COMPONENTS; d++) {
+    let diff = embedding[head_at + d] - embedding[tail_at + d];
+    dist_sq += diff * diff;
+  }
+  var coeff = attraction(dist_sq);
+  for (var d = 0u; d < N_COMPONENTS; d++) {
+    var step = quantize(coeff * (embedding[head_at + d] - embedding[tail_at + d]));
+    if (symmetric) {
+      step *= 2;
+    } else {
+      atomicAdd(&forces[tail_at + d], -step);
+    }
+    if (d < LOCAL_DIMS) { force[d] = step; } else { atomicAdd(&forces[head_at + d], step); }
+  }
+
+  // --- Repulsion (negative samples) ---
   var rng = seed;
   for (var s = 0u; s < n_neg; s++) {
     rng = xorshift(rng);
-    let diff = pos - position2(rng % params.n_vertices);
-    force += quantize2(repulsion(dot(diff, diff)) * diff);
+    let sample_at = (rng % params.n_vertices) * N_COMPONENTS;
+    dist_sq = 0.0;
+    for (var d = 0u; d < N_COMPONENTS; d++) {
+      let diff = embedding[head_at + d] - embedding[sample_at + d];
+      dist_sq += diff * diff;
+    }
+    coeff = repulsion(dist_sq);
+    for (var d = 0u; d < N_COMPONENTS; d++) {
+      let step = quantize(coeff * (embedding[head_at + d] - embedding[sample_at + d]));
+      if (d < LOCAL_DIMS) { force[d] += step; } else { atomicAdd(&forces[head_at + d], step); }
+    }
   }
-  atomicAdd(&forces[i * 2u], force.x);
-  atomicAdd(&forces[i * 2u + 1u], force.y);
+
+  for (var d = 0u; d < LOCAL_DIMS; d++) { atomicAdd(&forces[head_at + d], force[d]); }
 }
 
 @compute @workgroup_size(256)
@@ -105,8 +135,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 
   let i = head[edge_idx];
   let j = tail[edge_idx];
-  let nc = params.n_components;
-
   epoch_of_next_sample[edge_idx] += eps;
 
   var n_neg = 0u;
@@ -119,44 +147,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
   }
 
   // 2654435761u is the 32-bit golden-ratio hash constant (0x9E3779B1).
-  var rng = xorshift(rng_seeds[edge_idx] + params.current_epoch * 2654435761u);
-  if (nc == 2u) {
-    update2(i, j, n_neg, rng);
-    return;
-  }
-
-  // --- Attraction (both endpoints: umap-learn's move_other=True) ---
-  var dist_sq : f32 = 0.0;
-  for (var d = 0u; d < nc; d++) {
-    let diff = embedding[i * nc + d] - embedding[j * nc + d];
-    dist_sq += diff * diff;
-  }
-
-  let grad_coeff_attr = attraction(dist_sq);
-  for (var d = 0u; d < nc; d++) {
-    let diff = embedding[i * nc + d] - embedding[j * nc + d];
-    let grad = clip(grad_coeff_attr * diff);
-    atomicAdd(&forces[i * nc + d],  i32(grad * FORCE_SCALE));
-    atomicAdd(&forces[j * nc + d], -i32(grad * FORCE_SCALE));
-  }
-
-  // --- Repulsion (negative samples) ---
-  for (var s = 0u; s < n_neg; s++) {
-    rng = xorshift(rng);
-    let k = rng % params.n_vertices;
-
-    var neg_dist_sq : f32 = 0.0;
-    for (var d = 0u; d < nc; d++) {
-      let diff = embedding[i * nc + d] - embedding[k * nc + d];
-      neg_dist_sq += diff * diff;
-    }
-    let grad_coeff_rep = repulsion(neg_dist_sq);
-    if (grad_coeff_rep <= 0.0) { continue; }
-
-    for (var d = 0u; d < nc; d++) {
-      let diff = embedding[i * nc + d] - embedding[k * nc + d];
-      let grad = clip(grad_coeff_rep * diff);
-      atomicAdd(&forces[i * nc + d], i32(grad * FORCE_SCALE));
-    }
-  }
+  let rng = xorshift(rng_seeds[edge_idx] + params.current_epoch * 2654435761u);
+  update(i, j, n_neg, rng);
 }

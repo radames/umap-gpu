@@ -24,7 +24,7 @@ model.dispose(); // releases the training cache and keeps the embedding
 ```
 
 - With 15 neighbors, `knnAlgorithm: 'auto'` switches to approximate search at 65,536 points on WebGPU and 4,096 on the CPU. Use `'exact'` to keep the previous all-pairs behavior or `'nn-descent'` to request approximation sooner.
-- Keep `maxNeighbors` small. Graph and optimizer memory grow with the number of neighbors. A flat input avoids per-point objects. For responsive UI, run large fits in a Web Worker because graph construction and spectral initialization are synchronous.
+- Keep `maxNeighbors` small. Graph and optimizer memory grow with the number of neighbors. A flat input avoids per-point objects. For a responsive UI, run large fits in a Web Worker: graph construction is synchronous, and spectral initialization also runs on the CPU.
 - `init: 'random'` skips the spectral solver and changes the starting layout. Keep the default `'spectral'` for closer agreement with Python.
 
 See [nearest neighbors and memory limits](https://radames.github.io/umap-gpu/guide/configuration#nearest-neighbors) for the tradeoffs.
@@ -97,6 +97,8 @@ requestAnimationFrame(frame);
 
 slider.oninput = () => umap.setParams({ minDist: +slider.value }); // re-layout from the current positions
 ```
+
+When the data itself changes a little between calls (same items, same order), start from the previous neighbors and positions with `initializeFit(newVectors, { neighbors: 'refine', init: 'previous' })`. See [re-fitting data that changes](https://radames.github.io/umap-gpu/guide/configuration#re-fitting-data-that-changes).
 
 `fit()` / `fit_transform()` accept `{ onProgress, signal }`: aborting the signal rejects and keeps the previous model; a progress callback returning `false` stops early and keeps the partial result. `init` (`'spectral'`, `'random'` or your own positions) and `backend` (`'auto'`, `'gpu'`, `'cpu'`) are options too. Try the [live demo](https://radames.github.io/umap-gpu/demo/), or run `npm run dev` to serve it from `examples/realtime/`.
 

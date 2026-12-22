@@ -1,6 +1,7 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { computeKnn, useDescent } from '../knn';
-import { descentPlan } from '../nn-descent';
+import { cpuDescent, descentPlan } from '../nn-descent';
+import { cpuKnn } from '../fallback/cpu-knn';
 import { METRICS, metricDistance } from '../metric';
 import { makeRng } from '../rng';
 import { getGPUDevice } from '../gpu/device';
@@ -13,6 +14,7 @@ const n = 1403;
 const dim = 17;
 const k = 15;
 const train = Float32Array.from({ length: n * dim }, () => rng() - 0.5);
+const KERNELS = ['sqeuclidean', 'manhattan'] as const;
 const common = { n, dim, k, train, algorithm: 'nn-descent', seed: 101 } as const;
 
 describe('training search selection', () => {
@@ -159,19 +161,62 @@ for (const backend of ['cpu', 'gpu'] as const) {
       ).toBe(true);
     });
 
-    if (backend === 'gpu')
-      it('spans four storage buffers and rejects when even four cannot hold the input', async () => {
-        const device = (await getGPUDevice())!;
-        const n = 103;
-        const dim = 160;
-        const data = Float32Array.from({ length: n * dim }, () => rng());
-        const plan = await descentPlan(data, n, dim, k, 5, async () => {});
-        const search = (limit: number) =>
-          gpuDescent(device, data, dim, k, 'sqeuclidean', plan, undefined, limit);
-        const one = await search(Infinity);
-        const four = await search(26 * dim * 4);
-        expect(four).toEqual(one);
-        await expect(search(25 * dim * 4)).rejects.toThrow(/storage buffer limit/);
+    if (backend === 'cpu')
+      it.each(KERNELS)("returns the exact search's %s distances bit for bit", async (kernel) => {
+        // Every remainder of the unrolled loop, below and above its early exit.
+        for (const dim of [1, 2, 3, 4, 17, 66, 71]) {
+          const n = 300;
+          const data = train.subarray(0, n * dim);
+          const plan = await descentPlan(data, n, dim, k, 5, async () => {});
+          const approx = await cpuDescent(data, dim, k, kernel, plan, async () => {});
+          const exact = await cpuKnn(data, n, dim, n, null, undefined, kernel);
+          for (let i = 0; i < n; i++) {
+            const truth = new Map<number, number>();
+            for (let e = i * n; e < (i + 1) * n; e++) truth.set(exact.indices[e], exact.dists[e]);
+            for (let e = i * k; e < (i + 1) * k; e++) {
+              expect(approx.dists[e]).toBe(truth.get(approx.indices[e]));
+            }
+          }
+        }
       });
+
+    if (backend === 'gpu')
+      it.each(KERNELS)(
+        'returns the same %s lists from the wide and narrow loops',
+        async (kernel) => {
+          const device = (await getGPUDevice())!;
+          const plan = await descentPlan(train, n, dim, k, 5, async () => {});
+          // Zero columns change the loops, not the distances. More rows than
+          // slots in the shader's table of seen candidates forces evictions.
+          const wideDim = 16 * 16 + 1;
+          const wide = new Float32Array(n * wideDim);
+          for (let i = 0; i < n; i++) {
+            wide.set(train.subarray(i * dim, (i + 1) * dim), i * wideDim);
+          }
+          const spy = vi.spyOn(device, 'createComputePipelineAsync');
+          const a = await gpuDescent(device, train, dim, k, kernel, plan);
+          const b = await gpuDescent(device, wide, wideDim, k, kernel, plan);
+          expect(spy.mock.lastCall![0].compute.constants).toMatchObject({ WIDE: 1 });
+          spy.mockRestore();
+          expect(b).toEqual(a);
+        }
+      );
+
+    if (backend === 'gpu')
+      it.each([160, 272])(
+        'spans four storage buffers and rejects when even four cannot hold the input (%i dimensions)',
+        async (dim) => {
+          const device = (await getGPUDevice())!;
+          const n = 103;
+          const data = Float32Array.from({ length: n * dim }, () => rng());
+          const plan = await descentPlan(data, n, dim, k, 5, async () => {});
+          const search = (limit: number) =>
+            gpuDescent(device, data, dim, k, 'sqeuclidean', plan, undefined, limit);
+          const one = await search(Infinity);
+          const four = await search(26 * dim * 4);
+          expect(four).toEqual(one);
+          await expect(search(25 * dim * 4)).rejects.toThrow(/storage buffer limit/);
+        }
+      );
   });
 }

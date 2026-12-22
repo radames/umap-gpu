@@ -64,6 +64,20 @@ export function kernelToDistance(raw: ArrayLike<number>, metric: UMAPMetric): Fl
   return out;
 }
 
+/**
+ * What `kernelToDistance` does, for the shaders: nothing (0), square root (1)
+ * or half (2).
+ *
+ * @internal
+ */
+export type DistanceConversion = 0 | 1 | 2;
+
+/** @internal */
+export function distanceConversion(metric: UMAPMetric): DistanceConversion {
+  if (metric === 'manhattan') return 0;
+  return metric === 'euclidean' ? 1 : 2;
+}
+
 /** A row-major matrix of `n` rows. @internal */
 export interface RowSet {
   data: Float32Array;

@@ -18,8 +18,8 @@ const MAX_SPECTRAL_COMPONENTS = 1024;
  * eigenvalues. umap-learn uses ARPACK (`eigsh`); there is no sparse
  * eigensolver in the browser, so this uses an exact dense eigensolver for
  * small graphs and Chebyshev-filtered subspace iteration with Rayleigh-Ritz
- * for larger ones (same tolerance, 1e-4). Eigenvector signs are fixed
- * deterministically (largest-magnitude entry positive); ARPACK's are arbitrary.
+ * for larger ones. Eigenvector signs are fixed deterministically
+ * (largest-magnitude entry positive); ARPACK's are arbitrary.
  *
  * Disconnected graph (`multi_component_layout`): each connected component is
  * laid out on its own and placed around a meta-layout of the components —
@@ -39,17 +39,42 @@ const MAX_SPECTRAL_COMPONENTS = 1024;
  *   Without it the meta-layout is random, as in umap-learn when `data` is None.
  * @param metric      - Input metric, for the distances between component
  *   centroids in the meta-layout (default `'euclidean'`).
+ * @param signal      - Checked whenever the solver yields to the event loop
+ *   (about every 50 ms); the promise then rejects with `signal.reason`.
  */
-export function spectralInit(
+export async function spectralInit(
   graph: FuzzyGraph,
   n: number,
   nComponents: number,
   rng: () => number,
   data?: SpectralInput | null,
-  metric: UMAPMetric = 'euclidean'
-): Float32Array {
-  const coords = spectralLayout(graph, n, nComponents, rng, data ?? null, metric);
+  metric: UMAPMetric = 'euclidean',
+  signal?: AbortSignal
+): Promise<Float32Array> {
+  const coords = await spectralLayout(graph, n, nComponents, rng, data ?? null, metric, signal);
   return scaleToBox(coords, n, nComponents, rng);
+}
+
+/** Milliseconds of work between two yields to the event loop. */
+const CHUNK_MS = 50;
+
+/**
+ * Time-based yielding, as in the CPU k-NN: `if (pacer.due()) await pacer.pause()`
+ * between synchronous pieces of work. It never affects the result.
+ */
+class Pacer {
+  private _last = performance.now();
+  constructor(private readonly _signal?: AbortSignal) {}
+
+  due(): boolean {
+    return performance.now() - this._last >= CHUNK_MS;
+  }
+
+  async pause(): Promise<void> {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    this._signal?.throwIfAborted();
+    this._last = performance.now();
+  }
 }
 
 /**
@@ -83,14 +108,16 @@ function scaleToBox(coords: Float64Array, n: number, dim: number, rng: () => num
  *
  * @internal
  */
-export function spectralLayout(
+export async function spectralLayout(
   graph: FuzzyGraph,
   n: number,
   dim: number,
   rng: () => number,
   data: SpectralInput | null,
-  metric: UMAPMetric = 'euclidean'
-): Float64Array {
+  metric: UMAPMetric = 'euclidean',
+  signal?: AbortSignal
+): Promise<Float64Array> {
+  const pacer = new Pacer(signal);
   const { count, labels } = connectedComponents(graph, n);
   // Fuzzy graphs are row-sorted; build the row boundaries once. The rare
   // unsorted input still works via a stable counting sort.
@@ -114,8 +141,8 @@ export function spectralLayout(
     }
   }
   const csr = { offsets, cols, vals };
-  if (count > 1) return multiComponentLayout(csr, n, count, labels, dim, rng, data, metric);
-  return connectedSpectralLayout(csr, n, dim, rng);
+  if (count > 1) return multiComponentLayout(csr, n, count, labels, dim, rng, data, metric, pacer);
+  return connectedSpectralLayout(csr, n, dim, rng, pacer);
 }
 
 /** Uniform(-10, 10), umap-learn's fallback when spectral init is impossible. */
@@ -125,9 +152,17 @@ function uniformBox(n: number, dim: number, rng: () => number): Float64Array {
   return out;
 }
 
-// While filtering the trial subspace, read each sparse entry only once
-// per three vectors. The usual 2D embedding has 6 trial vectors.
-type BlockProduct = (x: Float64Array[], y: Float64Array[]) => void;
+/**
+ * One step of a Chebyshev recurrence, `y ← scale · (A x − shift · x) − carry · y`,
+ * on vectors stored interleaved (`x[i * width + j]` is entry i of vector j).
+ */
+type FilterStep = (
+  x: Float64Array,
+  y: Float64Array,
+  scale: number,
+  shift: number,
+  carry: number
+) => void;
 
 interface Adjacency {
   offsets: Uint32Array;
@@ -136,14 +171,15 @@ interface Adjacency {
 }
 
 /** Eigenvector layout of a connected graph, or one of its components. */
-function connectedSpectralLayout(
+async function connectedSpectralLayout(
   graph: Adjacency,
   n: number,
   dim: number,
   rng: () => number,
+  pacer: Pacer,
   ids?: Uint32Array,
   local?: Uint32Array
-): Float64Array {
+): Promise<Float64Array> {
   if (n < dim + 1) return uniformBox(n, dim, rng);
 
   // Convert just this component to local vertex ids. Only the column
@@ -183,39 +219,51 @@ function connectedSpectralLayout(
     }
   };
 
-  const triple: BlockProduct = ([x0, x1, x2], [y0, y1, y2]) => {
-    for (let r = 0; r < n; r++) {
-      let a = 0,
-        b = 0,
-        c = 0;
+  // Six vectors per pass over the graph: filtering is mostly waiting for
+  // memory, and the usual 2D embedding has six trial vectors.
+  const step6: FilterStep = (x, y, scale, shift, carry) => {
+    for (let r = 0, o = 0; r < n; r++, o += 6) {
+      let s0 = -shift * x[o];
+      let s1 = -shift * x[o + 1];
+      let s2 = -shift * x[o + 2];
+      let s3 = -shift * x[o + 3];
+      let s4 = -shift * x[o + 4];
+      let s5 = -shift * x[o + 5];
       const end = offsets[r + 1];
       for (let e = offsets[r]; e < end; e++) {
-        const j = cols[e];
+        const j = cols[e] * 6;
         const v = w[e];
-        a += v * x0[j];
-        b += v * x1[j];
-        c += v * x2[j];
+        s0 += v * x[j];
+        s1 += v * x[j + 1];
+        s2 += v * x[j + 2];
+        s3 += v * x[j + 3];
+        s4 += v * x[j + 4];
+        s5 += v * x[j + 5];
       }
-      y0[r] = a;
-      y1[r] = b;
-      y2[r] = c;
+      y[o] = scale * s0 - carry * y[o];
+      y[o + 1] = scale * s1 - carry * y[o + 1];
+      y[o + 2] = scale * s2 - carry * y[o + 2];
+      y[o + 3] = scale * s3 - carry * y[o + 3];
+      y[o + 4] = scale * s4 - carry * y[o + 4];
+      y[o + 5] = scale * s5 - carry * y[o + 5];
     }
   };
-  const vecs = nonTrivialEigenvectors(
+  const dense = () => {
+    const M = new Float64Array(n * n);
+    for (let r = 0; r < n; r++) {
+      for (let e = offsets[r]; e < offsets[r + 1]; e++) M[r * n + cols[e]] += w[e];
+    }
+    return M;
+  };
+  const op = {
     n,
-    dim,
     matvec,
-    trivial,
-    rng,
-    () => {
-      const dense = new Float64Array(n * n);
-      for (let r = 0; r < n; r++) {
-        for (let e = offsets[r]; e < offsets[r + 1]; e++) dense[r * n + cols[e]] += w[e];
-      }
-      return dense;
-    },
-    triple
-  );
+    step6,
+    dense,
+    denseMax: GRAPH_DENSE_MAX,
+    tolScale: n <= SMALL_GRAPH ? SMALL_TOL_SCALE : 1,
+  };
+  const vecs = await nonTrivialEigenvectors(op, dim, trivial, rng, pacer);
   if (!vecs) return uniformBox(n, dim, rng);
 
   const out = new Float64Array(n * dim);
@@ -227,7 +275,7 @@ function connectedSpectralLayout(
 }
 
 /** umap-learn's `multi_component_layout`. */
-function multiComponentLayout(
+async function multiComponentLayout(
   graph: Adjacency,
   n: number,
   count: number,
@@ -235,11 +283,12 @@ function multiComponentLayout(
   dim: number,
   rng: () => number,
   data: SpectralInput | null,
-  metric: UMAPMetric
-): Float64Array {
+  metric: UMAPMetric,
+  pacer: Pacer
+): Promise<Float64Array> {
   let meta: Float64Array;
   if (count > 2 * dim || count > MAX_SPECTRAL_COMPONENTS) {
-    meta = componentLayout(data, count, labels, dim, rng, metric);
+    meta = await componentLayout(data, count, labels, dim, rng, metric, pacer);
   } else {
     // ± unit vectors: k = ceil(count / 2) axes, then their negatives.
     const k = Math.ceil(count / 2);
@@ -258,6 +307,7 @@ function multiComponentLayout(
 
   const out = new Float64Array(n * dim);
   for (let label = 0; label < count; label++) {
+    if (pacer.due()) await pacer.pause();
     // Half the distance to the nearest other component's meta position.
     // Grid cells are one unit apart, so no all-pairs scan is needed.
     const grid = count > MAX_SPECTRAL_COMPONENTS;
@@ -282,7 +332,7 @@ function multiComponentLayout(
       }
     } else {
       const ids = members.subarray(starts[label], starts[label + 1]);
-      const sub = connectedSpectralLayout(graph, size, dim, rng, ids, local);
+      const sub = await connectedSpectralLayout(graph, size, dim, rng, pacer, ids, local);
       let maxAbs = 0;
       for (let t = 0; t < sub.length; t++) maxAbs = Math.max(maxAbs, Math.abs(sub[t]));
       const expansion = maxAbs > 0 ? dataRange / maxAbs : 1;
@@ -305,14 +355,15 @@ function multiComponentLayout(
  *
  * @internal
  */
-export function componentLayout(
+export async function componentLayout(
   data: SpectralInput | null,
   count: number,
   labels: Int32Array,
   dim: number,
   rng: () => number,
-  metric: UMAPMetric
-): Float64Array {
+  metric: UMAPMetric,
+  pacer = new Pacer()
+): Promise<Float64Array> {
   const out = new Float64Array(count * dim);
   if (count > MAX_SPECTRAL_COMPONENTS) {
     // Randomly assign components to disjoint cells, avoiding a dependence
@@ -392,7 +443,14 @@ export function componentLayout(
     }
   };
 
-  const vecs = nonTrivialEigenvectors(count, dim, matvec, dd, rng, () => A);
+  const op = {
+    n: count,
+    matvec,
+    dense: () => A,
+    denseMax: COMPONENT_DENSE_MAX,
+    tolScale: COMPONENT_TOL_SCALE,
+  };
+  const vecs = await nonTrivialEigenvectors(op, dim, dd, rng, pacer);
   if (!vecs) {
     for (let i = 0; i < out.length; i++) out[i] = rng() * 10;
     return out;
@@ -450,34 +508,79 @@ function gaussian(rng: () => number): () => number {
 
 // ─── Eigensolvers ─────────────────────────────────────────────────────────────
 
-/** Graphs up to this size are solved exactly with a dense eigensolver. */
-const DENSE_MAX = 200;
-const EIG_TOL = 1e-4;
-const CHEB_DEGREE = 10;
-const MAX_ITERATIONS = 100;
+/**
+ * Largest sparse graph solved with the dense eigensolver, whose sweeps cost
+ * O(n³). The iterative solver is faster above it.
+ */
+const GRAPH_DENSE_MAX = 20;
+/**
+ * The same for the component meta-layout. It is solved once per layout, and
+ * far-apart centroids give a (nearly) degenerate spectrum, which the dense
+ * solver with `randomizeDegenerate` resolves exactly.
+ */
+const COMPONENT_DENSE_MAX = 200;
 
 /**
- * Unit eigenvectors for the `k` largest eigenvalues of the symmetric operator
- * A (spectrum in [-1, 1]), excluding the known top eigenvector `trivial`.
- * Ordered by decreasing eigenvalue. Returns null if the result is not finite.
+ * Accepted residual ‖Av − θv‖ of a wanted unit eigenvector: EIG_TOL, or
+ * EIG_REL_TOL times its Laplacian eigenvalue 1 − θ where that is smaller. The
+ * error of an eigenvector is about its residual over the distance to the next
+ * eigenvalue. On elongated manifolds the wanted eigenvalues and their
+ * distances are themselves below 1e-4, so an absolute bound alone would accept
+ * mixtures of eigenvectors (ARPACK's bound in umap-learn is relative too).
+ */
+const EIG_TOL = 1e-4;
+const EIG_REL_TOL = 0.1;
+/** Graphs up to this size get both bounds SMALL_TOL_SCALE times tighter, at little cost. */
+const SMALL_GRAPH = 200;
+const SMALL_TOL_SCALE = 1e-4;
+/** The same factor for the component meta-layout, whose matrix is at most 1024². */
+const COMPONENT_TOL_SCALE = 1e-2;
+
+/** Chebyshev filter degree: its range, and the sum over all iterations. */
+const MIN_DEGREE = 10;
+const MAX_DEGREE = 80;
+const MAX_TOTAL_DEGREE = 1000;
+/** Largest amplification in one filter pass (natural log, 1e10): keeps rounding errors small. */
+const MAX_LOG_GROWTH = 23;
+
+/** A symmetric operator with spectrum in [-1, 1]. */
+interface Operator {
+  n: number;
+  matvec: (x: Float64Array, y: Float64Array) => void;
+  /**
+   * Filter step on six interleaved vectors at once. Requires `trivial` to be
+   * an exact eigenvector, as it is for a connected graph.
+   */
+  step6?: FilterStep;
+  /** The full matrix, row-major. */
+  dense: () => Float64Array;
+  /** Use the dense eigensolver up to this size. */
+  denseMax: number;
+  /** Factor on the accepted residual. */
+  tolScale: number;
+}
+
+/**
+ * Unit eigenvectors for the `k` largest eigenvalues of the operator, excluding
+ * the known top eigenvector `trivial`. Ordered by decreasing eigenvalue.
+ * Returns null if the result is not finite.
  *
- * For n ≤ DENSE_MAX the full matrix from `dense()` is diagonalized and the
+ * For n ≤ denseMax the full matrix from `dense()` is diagonalized and the
  * largest eigenvalue (the trivial one) dropped, which is what umap-learn does
  * with the k+1 smallest eigenpairs of L. Larger operators use
  * Chebyshev-filtered subspace iteration on the complement of `trivial`.
  */
-function nonTrivialEigenvectors(
-  n: number,
+async function nonTrivialEigenvectors(
+  op: Operator,
   k: number,
-  matvec: (x: Float64Array, y: Float64Array) => void,
   trivial: Float64Array,
   rng: () => number,
-  dense: () => Float64Array,
-  triple?: BlockProduct
-): Float64Array[] | null {
+  pacer: Pacer
+): Promise<Float64Array[] | null> {
+  const { n } = op;
   let vecs: Float64Array[];
-  if (n <= DENSE_MAX) {
-    const { values, vectors } = jacobiEigen(dense(), n);
+  if (n <= op.denseMax) {
+    const { values, vectors } = jacobiEigen(op.dense(), n);
     const order = Array.from(values.keys()).sort((a, b) => values[b] - values[a]);
     const cols = order.map((c) => {
       const v = new Float64Array(n);
@@ -492,7 +595,7 @@ function nonTrivialEigenvectors(
     );
     vecs = cols.slice(1, k + 1);
   } else {
-    vecs = chebyshevSubspace(n, k, matvec, trivial, rng, triple);
+    vecs = await chebyshevSubspace(op, k, trivial, rng, pacer);
   }
   for (const v of vecs) for (const x of v) if (!Number.isFinite(x)) return null;
   return vecs;
@@ -553,18 +656,20 @@ function randomizeDegenerate(
  * Chebyshev-filtered subspace iteration with Rayleigh-Ritz (Zhou & Saad) for
  * the top `k` eigenpairs of P A P, P projecting out `trivial`. The filter
  * damps [-1, c], c the smallest Ritz value of the block, and amplifies the
- * wanted end. Stops when every wanted residual ‖Av − θv‖ is below EIG_TOL,
- * or after MAX_ITERATIONS, returning the current Ritz vectors.
+ * wanted end. Its degree is what the current residuals and Ritz values call
+ * for, under a limit that doubles from MIN_DEGREE to MAX_DEGREE, since the
+ * first Ritz values are poor estimates. Stops when every wanted residual is
+ * accepted (see EIG_TOL), or after MAX_TOTAL_DEGREE, returning the current
+ * Ritz vectors.
  */
-function chebyshevSubspace(
-  n: number,
+async function chebyshevSubspace(
+  { n, matvec, step6, tolScale }: Operator,
   k: number,
-  matvec: (x: Float64Array, y: Float64Array) => void,
   trivial: Float64Array,
   rng: () => number,
-  triple?: BlockProduct
-): Float64Array[] {
-  const p = Math.min(n - 1, Math.max(2 * k, k + 4));
+  pacer: Pacer
+): Promise<Float64Array[]> {
+  const p = Math.min(n - 1, Math.max(2 * k, k + 4, 6));
   const u0 = trivial.slice();
   normalize(u0);
   const randn = gaussian(rng);
@@ -578,31 +683,30 @@ function chebyshevSubspace(
     matvec(x, y);
     project(y);
   };
-  const apply: BlockProduct = (X, Y) => {
-    if (triple && X.length === 3) triple(X, Y);
-    else for (let j = 0; j < X.length; j++) matvec(X[j], Y[j]);
-    for (let j = 0; j < X.length; j++) project(Y[j]);
-  };
   const X: Float64Array[] = Array.from({ length: p }, () => {
     const v = new Float64Array(n);
     for (let i = 0; i < n; i++) v[i] = randn();
     return v;
   });
   orthonormalize(X, u0, randn);
-  // The filter and Ritz solve share scratch space. Both update X in place.
-  const width = triple ? 3 : 1;
-  const work = Array.from({ length: width }, () => new Float64Array(n));
-  const scratch = Array.from({ length: width }, () => new Float64Array(n));
-  const blocks = [];
-  for (let j = 0; j < p; j += width) {
-    const vectors = X.slice(j, j + width);
-    blocks.push({ vectors, tmp: work.slice(0, vectors.length) });
-  }
-  const tmp = work[0];
+  const tmp = new Float64Array(n);
+  const step1: FilterStep = (x, y, scale, shift, carry) => {
+    op(x, tmp);
+    for (let i = 0; i < n; i++) y[i] = scale * (tmp[i] - shift * x[i]) - carry * y[i];
+  };
+  // Trial vectors filtered six at a time; the others one by one.
+  const packed = step6 ? p - (p % 6) : 0;
+  const width = packed > 0 ? 6 : 1;
+  const work = [new Float64Array(n * width), new Float64Array(n * width)];
+  const single = work.map((buffer) => buffer.subarray(0, n));
+
   let values = rayleighRitz(X, op, tmp);
-  for (let iter = 0; iter < MAX_ITERATIONS; iter++) {
-    // Residuals of the wanted Ritz pairs.
-    let converged = true;
+  let limit = MIN_DEGREE;
+  let total = 0;
+  while (total < MAX_TOTAL_DEGREE) {
+    if (pacer.due()) await pacer.pause();
+    // Residuals of the wanted Ritz pairs, relative to what is accepted.
+    let excess = 0;
     for (let j = 0; j < k; j++) {
       op(X[j], tmp);
       let r = 0;
@@ -610,54 +714,80 @@ function chebyshevSubspace(
         const diff = tmp[i] - values[j] * X[j][i];
         r += diff * diff;
       }
-      if (Math.sqrt(r) > EIG_TOL) {
-        converged = false;
-        break;
-      }
+      const accept = tolScale * Math.min(EIG_TOL, EIG_REL_TOL * (1 - values[j]));
+      // The floor is what float64 can reach.
+      excess = Math.max(excess, Math.sqrt(r) / Math.max(accept, 1e-12));
     }
-    if (converged) break;
+    // Written so that NaN (a failed solve) stops here too.
+    if (!(excess > 1)) break;
 
     const cut = Math.max(-1 + 1e-6, Math.min(values[p - 1], 1 - 1e-6));
-    for (const block of blocks) chebyshevFilter(block.vectors, apply, block.tmp, scratch, -1, cut);
+    // Outside the damped interval T_m grows like cosh(m · acosh x), x the
+    // eigenvalue mapped so that [-1, cut] becomes [-1, 1].
+    const growth = (value: number) => Math.acosh(Math.max(1, (2 * (value + 1)) / (cut + 1) - 1));
+    // Bring the residual e² times below what is accepted.
+    const wanted = (Math.log(excess) + 2) / growth(values[k - 1]);
+    const degree = Math.floor(
+      Math.min(Math.max(wanted, MIN_DEGREE), limit, Math.max(2, MAX_LOG_GROWTH / growth(1)))
+    );
+    for (let first = 0; first < packed; first += 6) {
+      interleave(X, first, work[0]);
+      const out = await chebyshevFilter(step6!, work, cut, degree, pacer);
+      deinterleave(out, X, first);
+    }
+    for (let j = packed; j < p; j++) {
+      single[0].set(X[j]);
+      X[j].set(await chebyshevFilter(step1, single, cut, degree, pacer));
+    }
+    total += degree;
+    limit = Math.min(MAX_DEGREE, 2 * limit);
+    if (pacer.due()) await pacer.pause();
     orthonormalize(X, u0, randn);
+    if (pacer.due()) await pacer.pause();
     values = rayleighRitz(X, op, tmp);
   }
   return X.slice(0, k);
 }
 
-/** p_m(A) x with p_m the degree-m Chebyshev polynomial mapped to [lo, hi]. */
-function chebyshevFilter(
-  X: Float64Array[],
-  apply: BlockProduct,
-  work: Float64Array[],
-  ax: Float64Array[],
-  lo: number,
-  hi: number
-): void {
-  const n = X[0].length;
-  const e = (hi - lo) / 2;
-  const c = (hi + lo) / 2;
-  let prev = X;
+/**
+ * p_m(A) x, p_m the degree-m Chebyshev polynomial mapped to [-1, hi] and x the
+ * content of the first buffer. Overwrites both and returns the one with the
+ * result.
+ */
+async function chebyshevFilter(
+  step: FilterStep,
+  [x, work]: Float64Array[],
+  hi: number,
+  degree: number,
+  pacer: Pacer
+): Promise<Float64Array> {
+  const e = (hi + 1) / 2;
+  const c = (hi - 1) / 2;
+  let prev = x;
   let cur = work;
-  apply(prev, cur);
-  for (let j = 0; j < X.length; j++) {
-    const out = cur[j],
-      input = prev[j];
-    for (let i = 0; i < n; i++) out[i] = (out[i] - c * input[i]) / e;
+  step(prev, cur, 1 / e, c, 0);
+  for (let deg = 2; deg <= degree; deg++) {
+    if (pacer.due()) await pacer.pause();
+    step(cur, prev, 2 / e, c, 1);
+    [prev, cur] = [cur, prev];
   }
-  for (let deg = 2; deg <= CHEB_DEGREE; deg++) {
-    apply(cur, ax);
-    for (let j = 0; j < X.length; j++) {
-      const out = prev[j],
-        input = cur[j],
-        prod = ax[j];
-      for (let i = 0; i < n; i++) out[i] = (2 * (prod[i] - c * input[i])) / e - out[i];
-    }
-    const next = prev;
-    prev = cur;
-    cur = next;
+  return cur;
+}
+
+/** Copy the six vectors X[first..first + 5] into `out`, interleaved. */
+function interleave(X: Float64Array[], first: number, out: Float64Array): void {
+  for (let j = 0; j < 6; j++) {
+    const x = X[first + j];
+    for (let i = 0; i < x.length; i++) out[i * 6 + j] = x[i];
   }
-  if (cur !== X) for (let j = 0; j < X.length; j++) X[j].set(cur[j]);
+}
+
+/** The inverse of `interleave`. */
+function deinterleave(from: Float64Array, X: Float64Array[], first: number): void {
+  for (let j = 0; j < 6; j++) {
+    const x = X[first + j];
+    for (let i = 0; i < x.length; i++) x[i] = from[i * 6 + j];
+  }
 }
 
 /** Ritz vectors/values of the operator on span(X) (X orthonormal), descending. */

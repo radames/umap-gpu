@@ -5,22 +5,30 @@ export type CreateBuffer = (
   mappedAtCreation?: boolean
 ) => GPUBuffer;
 
-/** Own the search buffers across queue drains and readbacks. @internal */
+/**
+ * Own the buffers of `batches` across queue drains and readbacks. Every buffer
+ * is destroyed at the end, except those the generator returns: the promise
+ * resolves to them, and they belong to the caller.
+ *
+ * @internal
+ */
 export async function runGpuBatches(
   device: GPUDevice,
-  batches: (create: CreateBuffer) => Generator<Promise<unknown>, void>,
+  batches: (create: CreateBuffer) => Generator<Promise<unknown>, GPUBuffer[] | void>,
   signal?: AbortSignal
-): Promise<void> {
+): Promise<GPUBuffer[]> {
   const owned: GPUBuffer[] = [];
   const create: CreateBuffer = (size, usage, mappedAtCreation = false) => {
     const buffer = device.createBuffer({ size, usage, mappedAtCreation });
     owned.push(buffer);
     return buffer;
   };
+  let kept: GPUBuffer[] = [];
   try {
-    await submitBatches(device, batches(create), signal);
+    kept = (await submitBatches(device, batches(create), signal)) ?? [];
+    return kept;
   } finally {
-    for (const buffer of owned) buffer.destroy();
+    for (const buffer of owned) if (!kept.includes(buffer)) buffer.destroy();
   }
 }
 
@@ -28,14 +36,14 @@ export async function runGpuBatches(
 // intercept one another's errors.
 async function submitBatches(
   device: GPUDevice,
-  batches: Generator<Promise<unknown>, void>,
+  batches: Generator<Promise<unknown>, GPUBuffer[] | void>,
   signal?: AbortSignal
-): Promise<void> {
+): Promise<GPUBuffer[] | void> {
   signal?.throwIfAborted();
   while (true) {
     device.pushErrorScope('out-of-memory');
     device.pushErrorScope('validation');
-    let step: IteratorResult<Promise<unknown>, void>;
+    let step: IteratorResult<Promise<unknown>, GPUBuffer[] | void>;
     try {
       step = batches.next();
     } catch (error) {
@@ -55,11 +63,35 @@ async function submitBatches(
       if (scope.value) throw new Error(scope.value.message);
     }
     if (checkpoint.status === 'rejected') throw checkpoint.reason;
-    if (step.done) return;
+    if (step.done) return step.value;
   }
 }
 
-// Both k-NN shaders run one invocation per query.
+/** Allocate a storage buffer holding `data`. @internal */
+export function uploadStorage(
+  create: CreateBuffer,
+  data: Uint32Array | Int32Array | Float32Array
+): GPUBuffer {
+  const buffer = create(data.byteLength, GPUBufferUsage.STORAGE, true);
+  new Uint32Array(buffer.getMappedRange()).set(
+    new Uint32Array(data.buffer, data.byteOffset, data.length)
+  );
+  buffer.unmap();
+  return buffer;
+}
+
+/** Bounds the cost of one dispatch, in float operations. @internal */
+export const MAX_DISPATCH_WORK = 1e8;
+/**
+ * The same for the work queued between two waits: Chrome can lose the device if
+ * several seconds of dependent dispatches are queued together, even when each
+ * is short.
+ *
+ * @internal
+ */
+export const MAX_QUEUED_WORK = 8e8;
+
+// The shaders dispatched here run one invocation per point.
 const WORKGROUP_SIZE = 64;
 
 /** Round the work budget down to whole workgroups, with at least one group. @internal */

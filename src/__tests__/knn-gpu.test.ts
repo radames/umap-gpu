@@ -15,11 +15,17 @@ vi.mock('../gpu/knn', async (importOriginal) => {
 import { gpuKnn, packRows } from '../gpu/knn';
 import { runGpuBatches, type CreateBuffer } from '../gpu/batches';
 import { cpuKnn } from '../fallback/cpu-knn';
-import { computeKnn, AUTO_GPU_KNN_MIN_WORK, knnWork, resolveKnnBackend } from '../knn';
+import {
+  computeKnn,
+  AUTO_GPU_KNN_MIN_QUERIES,
+  AUTO_GPU_KNN_MIN_WORK,
+  knnWork,
+  resolveKnnBackend,
+} from '../knn';
 import { getGPUDevice, getKnnPipeline } from '../gpu/device';
 import { METRICS, metricDistance, type UMAPMetric } from '../metric';
 import { makeRng } from '../rng';
-import { randomMatrix } from './test-helpers';
+import { clusteredIntegers, randomMatrix } from './test-helpers';
 
 const webGPUAvailable: boolean = (globalThis as Record<string, unknown>).__webGPUAvailable === true;
 const gpuKnnSpy = vi.mocked(gpuKnn);
@@ -177,6 +183,56 @@ describe.skipIf(!webGPUAvailable)('exact k-NN on WebGPU', () => {
     expect(differing).toBeLessThan(n * k * 0.001);
   });
 
+  it.each(['sqeuclidean', 'manhattan'] as const)(
+    '%s: stopping early on wide rows changes neither neighbors, distances nor ties',
+    async (kernel) => {
+      const n = 301;
+      for (const dim of [32, 33, 64, 65, 130, 784]) {
+        const train = clusteredIntegers(n, dim, dim);
+        const queries = train.slice(20 * dim, 90 * dim);
+        for (let c = 0; c < dim; c++) queries[c] += 3;
+        for (const q of [null, queries]) {
+          for (const opts of [{}, { tileRows: 37 }]) {
+            for (const k of [2, 15, n]) {
+              const gpu = await gpuKnn(
+                device,
+                packRows(train, n, dim),
+                k,
+                q && packRows(q, q.length / dim, dim),
+                { ...opts, kernel }
+              );
+              const cpu = await cpuKnn(train, n, dim, k, q, undefined, kernel);
+              expect(Array.from(gpu.indices)).toEqual(Array.from(cpu.indices));
+              expect(Array.from(gpu.dists)).toEqual(Array.from(cpu.dists));
+            }
+          }
+        }
+      }
+    }
+  );
+
+  it.each(['sqeuclidean', 'manhattan'] as const)(
+    '%s: the first k columns of a wider search are the search for k, bit for bit',
+    async (kernel) => {
+      // Float data: k moves the early-exit bound, which must not affect the
+      // rounding of the distances that are kept.
+      const n = 400;
+      const dim = 200;
+      const rows = packRows(randomMatrix(n, dim, 21), n, dim);
+      const wide = await gpuKnn(device, rows, 40, null, { kernel });
+      const narrow = await gpuKnn(device, rows, 10, null, { kernel, tileRows: 33 });
+      for (let i = 0; i < n; i++) {
+        const [a, b] = [i * 40, i * 10];
+        expect(Array.from(narrow.indices.subarray(b, b + 10))).toEqual(
+          Array.from(wide.indices.subarray(a, a + 10))
+        );
+        expect(Array.from(narrow.dists.subarray(b, b + 10))).toEqual(
+          Array.from(wide.dists.subarray(a, a + 10))
+        );
+      }
+    }
+  );
+
   it('is deterministic', async () => {
     const data = randomMatrix(500, 24, 2);
     const a = await gpuKnn(device, packRows(data, 500, 24), 20);
@@ -301,6 +357,27 @@ describe.skipIf(!webGPUAvailable)('exact k-NN on WebGPU', () => {
       const g = await computeKnn({ train: big, n, dim, k: 15, backend: 'auto' });
       expect(g.backend).toBe('gpu');
       expect(gpuKnnSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("'auto' keeps a few queries on the CPU, however large the training set", async () => {
+      const enough = AUTO_GPU_KNN_MIN_QUERIES;
+      expect(resolveKnnBackend('auto', 1e12, 1)).toBe('cpu');
+      expect(resolveKnnBackend('auto', 1e12, enough - 1)).toBe('cpu');
+      expect(resolveKnnBackend('auto', 1e12, enough)).toBe('gpu');
+      expect(resolveKnnBackend('auto', AUTO_GPU_KNN_MIN_WORK - 1, enough)).toBe('cpu');
+      expect(resolveKnnBackend('gpu', 1, 1)).toBe('gpu');
+
+      const n = 5000;
+      const dim = Math.ceil(AUTO_GPU_KNN_MIN_WORK / (n * (enough - 1)));
+      const train = randomMatrix(n, dim, 12);
+      const search = { train, n, dim, k: 5 };
+      const few = train.slice(0, (enough - 1) * dim);
+      expect(knnWork(n, dim, enough - 1)).toBeGreaterThanOrEqual(AUTO_GPU_KNN_MIN_WORK);
+      expect((await computeKnn({ ...search, queries: few, backend: 'auto' })).backend).toBe('cpu');
+      expect(gpuKnnSpy).not.toHaveBeenCalled();
+      expect((await computeKnn({ ...search, queries: few, backend: 'gpu' })).backend).toBe('gpu');
+      const more = train.slice(0, enough * dim);
+      expect((await computeKnn({ ...search, queries: more, backend: 'auto' })).backend).toBe('gpu');
     });
 
     it("'gpu' runs small searches on the GPU, 'cpu' never does", async () => {

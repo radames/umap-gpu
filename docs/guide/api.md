@@ -63,8 +63,8 @@ The model caches its three stages: the k-NN search, the fuzzy graph, and the
 layout (initialisation + SGD). [`setParams()`](#setparams-opts) invalidates only
 the stages that depend on what changed.
 
-Calls that touch the model (`fit`, `fit_transform`, `initializeFit`, `step`,
-`getEmbedding`) run one at a time, in call order: starting one while another is
+Calls that touch the model (`fit`, `fit_transform`, `transform`,
+`initializeFit`, `step`, `getEmbedding`) run one at a time, in call order: starting one while another is
 in progress queues it. Don't await one of them from inside a progress callback
 of another, which would wait forever.
 
@@ -124,10 +124,10 @@ run. The k-NN search resolves `'auto'` separately, by its own size threshold
 #### `activeKnnAlgorithm`
 
 ```ts
-readonly activeKnnAlgorithm: 'exact' | 'nn-descent' | null
+readonly activeKnnAlgorithm: 'exact' | 'nn-descent' | 'refined' | 'reused' | null
 ```
 
-The search used for the cached training neighbors. Returns `null` before fitting and after `dispose()`. The algorithm can be selected with [`knnAlgorithm`](/guide/configuration#knnalgorithm).
+The search used for the cached training neighbors, or `'refined'` / `'reused'` when the last call started from the previous lists (see [`RefitOptions`](#refitoptions)). Returns `null` before fitting and after `dispose()`. The algorithm can be selected with [`knnAlgorithm`](/guide/configuration#knnalgorithm).
 
 ### Methods
 
@@ -140,7 +140,8 @@ async fit(vectors: UMAPInput, onProgress?: ProgressCallback | FitOptions): Promi
 ```
 
 Returns `this` for chaining. Calling `fit()` again recomputes every stage from
-the new data and replaces the model. If the fit fails or is aborted, the
+the new data and replaces the model, unless [`RefitOptions`](#refitoptions) let
+it start from the previous neighbors or embedding. If the fit fails or is aborted, the
 previous model (embedding, training data, cached stages) stays as it was. See [Progress and cancellation](#progress-and-cancellation).
 
 #### `transform(vectors, normalize?)`
@@ -148,6 +149,8 @@ previous model (embedding, training data, cached stages) stays as it was. See [P
 Project new (unseen) `vectors` into the embedding space learned by `fit()`. The training embedding is kept fixed; only the new-point positions are optimised.
 
 As in umap-learn, each new point starts at the weighted mean of its training neighbors' positions (or exactly on a training point it duplicates), then runs 100 epochs of SGD (30 above 10,000 new points, or `nEpochs / 3` when `nEpochs` is set) at a quarter of `learningRate`, always on the CPU. The neighbors come from an exact search among the training points, with the metric of the fit, on the GPU or the CPU as [`backend`](/guide/configuration#backend) decides for `m × n × dim` work (`m` new points, `n` training points).
+
+The input is validated and copied when `transform()` is called. The call then waits for model calls made before it (a `transform()` started during a `fit()` answers from the new model, once the fit is done), and yields to the event loop between epochs. Under `backend: 'auto'` the GPU search is used only from 48 new points.
 
 ```ts
 async transform(vectors: UMAPInput, normalize?: boolean): Promise<Float32Array>
@@ -220,7 +223,7 @@ setParams(opts: UMAPOptions): this
 | Changed option                                                                                                              | Recomputed                                                       |
 | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | `minDist`, `spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate`, `nEpochs`, `nComponents`, `backend`, `init` | layout only                                                      |
-| `localConnectivity`, `setOpMixRatio`, `nNeighbors` up to the neighbor count already searched                                | fuzzy graph + layout                                             |
+| `localConnectivity`, `setOpMixRatio`, `graphBackend`, `nNeighbors` up to the neighbor count already searched                | fuzzy graph + layout                                             |
 | `nNeighbors` above the count already searched (see [`maxNeighbors`](/guide/configuration#maxneighbors))                     | k-NN + graph + layout                                            |
 | `metric`, `knnAlgorithm`                                                                                                    | k-NN + graph + layout                                            |
 | `seed`                                                                                                                      | restart RNG, rebuild approximate neighbors and downstream stages |
@@ -242,22 +245,25 @@ umap.setParams({ nNeighbors: 8 }); // graph from the cached k-NN, then layout
 umap.setParams({ init: 'spectral' }); // re-initialize on the next step()
 ```
 
-#### `initializeFit(vectors?)`
+#### `initializeFit(vectors?, options?)`
 
 Prepare a layout run without running any epoch, for driving the optimization
 with `step()`. Returns the run's total number of epochs.
 
 ```ts
-async initializeFit(vectors?: UMAPInput): Promise<number>
+async initializeFit(vectors?: UMAPInput, options?: RefitOptions): Promise<number>
 ```
 
 - **With `vectors`**: computes the k-NN, the fuzzy graph and the initial
   embedding of the new data, like the first half of `fit()`. `this.embedding`
   becomes the initial positions. If it fails, the previous model stays usable.
+  The [`options`](#refitoptions) let data that changed a little start from the
+  previous neighbors and embedding.
 - **Without arguments**: starts a new run on the data already loaded, reusing
   the k-NN and graph if they are still valid for the current options, and
   starting from the current embedding (unless `init` was passed to
-  `setParams()`).
+  `setParams()`). `initializeFit(undefined, { init: 'previous' })` starts from
+  it in every case; the neighbor options only apply to new data.
 
 #### `step(nEpochs?)`
 
@@ -308,8 +314,13 @@ Free the GPU buffers of a layout run in progress, and drop the training data
 kept for `transform()` and the cached k-NN and graph, so the garbage
 collector can reclaim them. `embedding` stays available; `transform()` and
 `step()` throw until `fit()` or `initializeFit(vectors)` is called again. A
-`step()` waiting on the GPU when `dispose()` is called rejects. Calling
-`dispose()` more than once is safe.
+`fit()` or `initializeFit()` in progress when `dispose()` is called rejects,
+and so does a `step()` that is starting a new run or waiting on the GPU.
+Calling `dispose()` more than once is safe.
+
+With [`graphBackend: 'gpu'`](/guide/configuration#graphbackend) the model also
+keeps GPU buffers between calls. They are released once the calls made before
+`dispose()` have settled.
 
 ```ts
 dispose(): void
@@ -321,7 +332,7 @@ dispose(): void
 progress callback or a `FitOptions` object:
 
 ```ts
-interface FitOptions {
+interface FitOptions extends RefitOptions {
   onProgress?: ProgressCallback;
   signal?: AbortSignal;
 }
@@ -358,7 +369,7 @@ try {
 
 Invalid input fails fast with a descriptive `Error`:
 
-- **Options** (checked by the constructor and by `setParams()`): `nComponents` must be a positive integer, `nNeighbors` an integer `>= 2`, `maxNeighbors` (if set) an integer `>= 2`, `metric` one of `'euclidean'`, `'cosine'`, `'correlation'`, `'manhattan'`, `nEpochs` a non-negative integer, `spread > 0`, `0 <= minDist <= spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate` and `localConnectivity` finite and `>= 0`, `0 <= setOpMixRatio <= 1`, `backend` one of `'auto'`, `'gpu'`, `'cpu'`, and `init` `'spectral'`, `'random'` or a `Float32Array` of finite values.
+- **Options** (checked by the constructor and by `setParams()`): `nComponents` must be a positive integer, `nNeighbors` an integer `>= 2`, `maxNeighbors` (if set) an integer `>= 2`, `metric` one of `'euclidean'`, `'cosine'`, `'correlation'`, `'manhattan'`, `nEpochs` a non-negative integer, `spread > 0`, `0 <= minDist <= spread`, `learningRate`, `repulsionStrength`, `negativeSampleRate` and `localConnectivity` finite and `>= 0`, `0 <= setOpMixRatio <= 1`, `backend` one of `'auto'`, `'gpu'`, `'cpu'`, `graphBackend` one of `'cpu'`, `'gpu'`, and `init` `'spectral'`, `'random'` or a `Float32Array` of finite values.
 - **`init` shape**: an array `init` must hold `n × nComponents` values; this is checked when the layout starts (`fit()`, `initializeFit()`, `step()`), and by `setParams()` when the model already has data.
 - **Input** (checked by `fit()` and `transform()`): empty input, rows of different lengths, zero-length rows, `NaN` / `±Infinity` values, and values beyond the float32 range (about `±3.4e38`; data is processed as float32) are rejected. For `{ data, dim }`, `dim` must be a positive integer that divides `data.length`.
 - **Point count**: `fit()` needs at least 2 points. `nNeighbors` counts the point itself; when `n <= nNeighbors` it is clamped to `n - 1` (as in umap-learn) instead of failing, and `transform()` uses the same clamped count.
@@ -466,6 +477,8 @@ interface UMAPOptions {
   init?: UMAPInit;
   /** Where the k-NN search and the SGD run: 'auto', 'gpu' or 'cpu' (default: 'auto') */
   backend?: UMAPBackend;
+  /** Where the fuzzy graph is built when the SGD runs on the GPU: 'cpu' or 'gpu' (default: 'cpu') */
+  graphBackend?: 'cpu' | 'gpu';
   /** Random seed for reproducible results (default: none → Math.random) */
   seed?: number;
   /** Enable timing instrumentation via console.time/timeEnd (default: false) */
@@ -497,10 +510,28 @@ type UMAPBackend = 'auto' | 'gpu' | 'cpu';
 
 See [`backend`](/guide/configuration#backend).
 
+### `RefitOptions`
+
+Options of `initializeFit(vectors, options)`, `fit()` and `fit_transform()`
+for new data that is close to the data the model holds: the same items in the
+same order, with features that changed a little. See
+[Re-fitting data that changes](/guide/configuration#re-fitting-data-that-changes).
+
+```ts
+interface RefitOptions {
+  neighbors?: 'search' | 'refine' | 'reuse'; // default 'search'
+  refineRounds?: number; // default 1, for 'refine'
+  init?: 'previous';
+}
+```
+
+Options that do not fit what the model holds have no effect. The function
+`fit()` always creates a new model, so they do nothing there.
+
 ### `FitOptions`
 
 ```ts
-interface FitOptions {
+interface FitOptions extends RefitOptions {
   onProgress?: ProgressCallback;
   signal?: AbortSignal;
 }

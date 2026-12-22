@@ -2,6 +2,7 @@
 
 import { getGPUDevice, getSgdPipelines } from './device.js';
 import type { SgdPipelines } from './device.js';
+import type { GpuEdges } from './fuzzy-graph.js';
 
 import { alphaSchedule } from '../fallback/cpu-sgd.js';
 
@@ -40,6 +41,40 @@ export function sgdDispatchSize(length: number, limit: number): [number, number]
   return [Math.ceil(groups / y), y];
 }
 
+/** Hash of the directed edge (i, j) with period bits `w` (murmur3's finalizer). */
+function hashEdge(i: number, j: number, w: number): number {
+  let h = Math.imul(i ^ w, 0x85ebca6b) ^ j;
+  h = Math.imul(h ^ (h >>> 15), 0xc2b2ae35);
+  return h ^ (h >>> 13);
+}
+
+/**
+ * Whether the edges pair up as (i, j) and (j, i) with the same float32 sampling
+ * period (`periodBits`, the bits of `epochs_per_sample`), so that both
+ * directions always fire in the same epoch. The edge order does not matter.
+ *
+ * Compares sums of hashes over the edges and over their reverses, which avoids
+ * the random reads of an exact lookup. A symmetric graph is always recognized;
+ * any other passes with a probability of about 2^-32.
+ *
+ * @internal
+ */
+export function isSymmetricGraph(
+  head: Uint32Array,
+  tail: Uint32Array,
+  periodBits: Uint32Array
+): boolean {
+  let a = 0;
+  let b = 0;
+  for (let e = 0; e < head.length; e++) {
+    const x = hashEdge(head[e], tail[e], periodBits[e]);
+    const y = hashEdge(tail[e], head[e], periodBits[e]);
+    a = (a + x - y) | 0;
+    b = (b + Math.imul(x ^ (x >>> 16), 0x9e3779b1) - Math.imul(y ^ (y >>> 16), 0x9e3779b1)) | 0;
+  }
+  return a === 0 && b === 0;
+}
+
 /**
  * GPU-accelerated SGD optimizer for UMAP embedding.
  *
@@ -57,6 +92,9 @@ export function sgdDispatchSize(length: number, limit: number): [number, number]
  *                                  force to the embedding and resets the
  *                                  accumulator to zero for the next epoch.
  *
+ * Pass 1 skips the scatter onto each edge's tail when the graph is symmetric
+ * (see sgd.wgsl), which `begin()` checks unless its caller knows it.
+ *
  * One command encoder batches up to 10 epochs in a single compute pass.
  *
  * A run is split into `begin()` (upload) → `GPUSgdRun.runEpochs()` (any
@@ -68,27 +106,22 @@ export function sgdDispatchSize(length: number, limit: number): [number, number]
  */
 export class GPUSgd {
   private device!: GPUDevice;
-  private pipelines!: SgdPipelines;
 
-  /**
-   * Acquire the shared device and its compute pipelines. Pipelines are
-   * compiled once per device (see `getSgdPipelines`), so this is cheap after
-   * the first call.
-   */
+  /** Acquire the shared device. */
   async init(): Promise<void> {
     // Use the shared cached device (handles device.lost and avoids exhausting
     // the browser's device limit on repeated fit() calls).
     const device = await getGPUDevice();
     if (!device) throw new Error('WebGPU not supported');
     this.device = device;
-    this.pipelines = await getSgdPipelines(device);
   }
 
   /**
    * Upload the embedding, graph and sampling schedule and return a run that
    * is ready for its first epoch. Draws one per-edge seed from `rng` per edge,
    * so a seeded `rng` makes the whole run reproducible bit for bit, however
-   * its epochs are split across `runEpochs()` calls.
+   * its epochs are split across `runEpochs()` calls. The first run on a device
+   * for a given `nComponents` compiles its pipelines (see `getSgdPipelines`).
    *
    * @param embedding   - Initial embedding positions [nVertices * nComponents]
    * @param head        - Edge source node indices
@@ -98,6 +131,10 @@ export class GPUSgd {
    * @param nComponents - Embedding dimensionality (typically 2)
    * @param nEpochs     - Total number of optimization epochs
    * @param params      - UMAP curve parameters and repulsion settings
+   * @param edges       - Symmetric edges already on this device, with their
+   *   schedule and seeds. They replace `head`, `tail` and `epochsPerSample`, and
+   *   nothing is drawn from `rng`. The run destroys `edges.owned`.
+   * @param knownSymmetric - The graph passes `isSymmetricGraph`: skip that check
    */
   async begin(
     embedding: Float32Array,
@@ -108,10 +145,13 @@ export class GPUSgd {
     nComponents: number,
     nEpochs: number,
     params: SGDParams,
-    rng: () => number = Math.random
+    rng: () => number = Math.random,
+    edges?: GpuEdges,
+    knownSymmetric = false
   ): Promise<GPUSgdRun> {
     if (!this.device) throw new Error('GPUSgd.begin(): call init() first');
     const device = this.device;
+    const pipelines = await getSgdPipelines(device, nComponents);
     // Allocation errors can be asynchronous. Pop both scopes before yielding
     // so concurrent runs sharing this device never intercept each other's errors.
     device.pushErrorScope('out-of-memory');
@@ -121,7 +161,7 @@ export class GPUSgd {
       try {
         run = new GPUSgdRun(
           device,
-          this.pipelines,
+          pipelines,
           embedding,
           head,
           tail,
@@ -130,7 +170,9 @@ export class GPUSgd {
           nComponents,
           nEpochs,
           params,
-          rng
+          rng,
+          edges,
+          knownSymmetric
         );
       } finally {
         const [validation, oom] = await Promise.all([
@@ -226,9 +268,11 @@ export class GPUSgdRun {
     nComponents: number,
     readonly nEpochs: number,
     params: SGDParams,
-    rng: () => number
+    rng: () => number,
+    edges?: GpuEdges,
+    knownSymmetric = false
   ) {
-    const nEdges = head.length;
+    const nEdges = edges?.count ?? head.length;
     this.byteLength = embedding.byteLength;
     const largest = Math.max(nEdges * 4, this.byteLength);
     const limit = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
@@ -248,26 +292,10 @@ export class GPUSgdRun {
         embedding,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
-      const headBuf = this.makeBuffer(head, GPUBufferUsage.STORAGE);
-      const tailBuf = this.makeBuffer(tail, GPUBufferUsage.STORAGE);
-      // Fill the mapped buffers directly, avoiding three edge-sized CPU
-      // temporaries. Round the period to f32 before dividing, as in the shader.
-      const epsBuf = this.mappedStorage(nEdges);
-      const eps = new Float32Array(epsBuf.getMappedRange());
-      eps.set(epochsPerSample);
-      const epochNextBuf = this.makeBuffer(eps, GPUBufferUsage.STORAGE);
-      const epochNextNegBuf = this.mappedStorage(nEdges);
-      const nextNeg = new Float32Array(epochNextNegBuf.getMappedRange());
-      if (params.negativeSampleRate > 0) {
-        for (let i = 0; i < nEdges; i++) nextNeg[i] = eps[i] / params.negativeSampleRate;
-      }
-      epochNextNegBuf.unmap();
-      epsBuf.unmap();
-
-      const seedsBuf = this.mappedStorage(nEdges);
-      const seeds = new Uint32Array(seedsBuf.getMappedRange());
-      for (let i = 0; i < nEdges; i++) seeds[i] = (rng() * 0xffffffff) | 0;
-      seedsBuf.unmap();
+      const source =
+        edges ?? this.uploadEdges(head, tail, epochsPerSample, params, rng, knownSymmetric);
+      if (edges) this.buffers.push(...edges.owned);
+      const symmetric = source.symmetric ? 1 : 0;
 
       // WebGPU buffers start zeroed.
       const forcesBuf = this.track(
@@ -282,7 +310,7 @@ export class GPUSgdRun {
         Math.min(nEpochs, MAX_BATCH_EPOCHS, Math.floor(MAX_BATCH_WORK / work))
       );
       const align = device.limits.minUniformBufferOffsetAlignment;
-      const size = 36; // Params: 4 u32 + 5 f32
+      const size = 40; // Params: 4 u32 + 5 f32 + 1 u32
       this.stride = (Math.ceil(size / align) * align) / 4;
       this.paramsData = new Uint32Array(slots * this.stride);
       this.paramsFloat = new Float32Array(this.paramsData.buffer);
@@ -301,20 +329,21 @@ export class GPUSgdRun {
           [params.a, params.b, params.gamma, params.negativeSampleRate],
           word + 4
         );
+        this.paramsData[word + 9] = symmetric;
         const uniform = { buffer: this.paramsBuf, offset: word * 4, size };
         this.sgdGroups.push(
           device.createBindGroup({
             layout: sgdLayout,
             entries: [
-              { binding: 0, resource: { buffer: epsBuf } },
-              { binding: 1, resource: { buffer: headBuf } },
-              { binding: 2, resource: { buffer: tailBuf } },
+              { binding: 0, resource: { buffer: source.period } },
+              { binding: 1, resource: { buffer: source.head } },
+              { binding: 2, resource: { buffer: source.tail } },
               { binding: 3, resource: { buffer: this.embeddingBuf } },
-              { binding: 4, resource: { buffer: epochNextBuf } },
+              { binding: 4, resource: { buffer: source.next } },
               { binding: 5, resource: uniform },
-              { binding: 6, resource: { buffer: seedsBuf } },
+              { binding: 6, resource: { buffer: source.seeds } },
               { binding: 7, resource: { buffer: forcesBuf } },
-              { binding: 8, resource: { buffer: epochNextNegBuf } },
+              { binding: 8, resource: { buffer: source.nextNegative } },
             ],
           })
         );
@@ -426,6 +455,40 @@ export class GPUSgdRun {
     for (const buf of this.buffers) buf.destroy();
     this.buffers.length = 0;
     this.readBuf = null;
+  }
+
+  private uploadEdges(
+    head: Uint32Array,
+    tail: Uint32Array,
+    epochsPerSample: ArrayLike<number>,
+    params: SGDParams,
+    rng: () => number,
+    knownSymmetric: boolean
+  ): Omit<GpuEdges, 'count' | 'owned'> {
+    const nEdges = head.length;
+    const headBuf = this.makeBuffer(head, GPUBufferUsage.STORAGE);
+    const tailBuf = this.makeBuffer(tail, GPUBufferUsage.STORAGE);
+    // Fill the mapped buffers directly, avoiding three edge-sized CPU
+    // temporaries. Round the period to f32 before dividing, as in the shader.
+    const period = this.mappedStorage(nEdges);
+    const epsRange = period.getMappedRange();
+    const eps = new Float32Array(epsRange);
+    eps.set(epochsPerSample);
+    const symmetric = knownSymmetric || isSymmetricGraph(head, tail, new Uint32Array(epsRange));
+    const next = this.makeBuffer(eps, GPUBufferUsage.STORAGE);
+    const nextNegative = this.mappedStorage(nEdges);
+    const nextNeg = new Float32Array(nextNegative.getMappedRange());
+    if (params.negativeSampleRate > 0) {
+      for (let i = 0; i < nEdges; i++) nextNeg[i] = eps[i] / params.negativeSampleRate;
+    }
+    nextNegative.unmap();
+    period.unmap();
+
+    const seeds = this.mappedStorage(nEdges);
+    const values = new Uint32Array(seeds.getMappedRange());
+    for (let i = 0; i < nEdges; i++) values[i] = (rng() * 0xffffffff) | 0;
+    seeds.unmap();
+    return { head: headBuf, tail: tailBuf, period, next, nextNegative, seeds, symmetric };
   }
 
   private assertLive(): void {

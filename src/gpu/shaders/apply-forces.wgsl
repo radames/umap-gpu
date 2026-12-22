@@ -19,6 +19,7 @@ struct Params {
   gamma          : f32,   // repulsion strength
   negative_sample_rate : f32,
   alpha          : f32,
+  symmetric      : u32,   // 1 if every edge has its reverse, with the same schedule
 }
 
 // Must match FORCE_SCALE in sgd.wgsl

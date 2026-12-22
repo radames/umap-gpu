@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { cpuSgdTransform } from '../fallback/cpu-sgd';
+import { CpuSgdRun, type CPUSgdParams } from '../fallback/cpu-sgd';
 import type { FuzzyGraph } from '../fuzzy-set';
 import { computeEpochsPerSample, findAB } from '../umap';
 
@@ -15,14 +15,42 @@ function makeBipartiteGraph(): FuzzyGraph {
 
 const params = findAB(0.1, 1.0);
 
-describe('cpuSgdTransform', () => {
+/** The optimization of `transform()`: moves `embeddingNew` only, and returns it. */
+function optimizeNew(
+  embeddingNew: Float32Array,
+  embeddingTrain: Float32Array,
+  graph: FuzzyGraph,
+  epochsPerSample: ArrayLike<number>,
+  nTrain: number,
+  nComponents: number,
+  nEpochs: number,
+  params: CPUSgdParams,
+  rng: () => number = Math.random
+): Float32Array {
+  new CpuSgdRun(
+    embeddingNew,
+    embeddingTrain,
+    graph.rows,
+    graph.cols,
+    epochsPerSample,
+    nTrain,
+    nComponents,
+    nEpochs,
+    params,
+    false,
+    rng
+  ).runEpochs(nEpochs);
+  return embeddingNew;
+}
+
+describe('CpuSgdRun over fixed training points', () => {
   it('returns a Float32Array of length nNew * nComponents', () => {
     const embeddingNew = new Float32Array([5, 0, -5, 0]); // 2 new pts × 2D
     const embeddingTrain = new Float32Array([1, 0, -1, 0]); // 2 train pts × 2D
     const graph = makeBipartiteGraph();
     const eps = computeEpochsPerSample(graph.vals, 10);
 
-    const result = cpuSgdTransform(embeddingNew, embeddingTrain, graph, eps, 2, 2, 2, 10, params);
+    const result = optimizeNew(embeddingNew, embeddingTrain, graph, eps, 2, 2, 10, params);
 
     expect(result).toBeInstanceOf(Float32Array);
     expect(result.length).toBe(4); // 2 pts × 2 dims
@@ -36,7 +64,7 @@ describe('cpuSgdTransform', () => {
     const eps = computeEpochsPerSample(graph.vals, 100);
 
     const before0 = embeddingNew[0]; // 10
-    cpuSgdTransform(embeddingNew, embeddingTrain, graph, eps, 2, 2, 2, 100, params);
+    optimizeNew(embeddingNew, embeddingTrain, graph, eps, 2, 2, 100, params);
 
     // New point 0 should have moved closer to training point 0 (at 0, 0)
     expect(Math.abs(embeddingNew[0])).toBeLessThan(Math.abs(before0));
@@ -49,7 +77,7 @@ describe('cpuSgdTransform', () => {
     const graph = makeBipartiteGraph();
     const eps = computeEpochsPerSample(graph.vals, 50);
 
-    cpuSgdTransform(embeddingNew, embeddingTrain, graph, eps, 2, 2, 2, 50, params);
+    optimizeNew(embeddingNew, embeddingTrain, graph, eps, 2, 2, 50, params);
 
     for (let i = 0; i < trainCopy.length; i++) {
       expect(embeddingTrain[i]).toBe(trainCopy[i]);
@@ -73,17 +101,15 @@ describe('cpuSgdTransform', () => {
       vals: new Float32Array([1]),
       nVertices: 1,
     };
-    cpuSgdTransform(
+    optimizeNew(
       new Float32Array([4, 4]),
       new Float32Array([0, 0, 1, 1, 2, 2]),
       graph,
       [1],
-      1,
       3,
       2,
       10,
       params,
-      undefined,
       rng
     );
     expect(draws.length).toBeGreaterThan(0);
@@ -96,7 +122,7 @@ describe('cpuSgdTransform', () => {
     const graph = makeBipartiteGraph();
     const eps = computeEpochsPerSample(graph.vals, 30);
 
-    const result = cpuSgdTransform(embeddingNew, embeddingTrain, graph, eps, 2, 2, 1, 30, params);
+    const result = optimizeNew(embeddingNew, embeddingTrain, graph, eps, 2, 1, 30, params);
 
     expect(result).toBeInstanceOf(Float32Array);
     expect(result.length).toBe(2);

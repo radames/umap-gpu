@@ -5,7 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { cpuKnn } from '../fallback/cpu-knn';
 import { AUTO_GPU_KNN_MIN_WORK, computeKnn, knnWork, resolveKnnBackend } from '../knn';
-import { euclidean, exactKnn, listRows, randomMatrix } from './test-helpers';
+import { clusteredIntegers, euclidean, exactKnn, listRows, randomMatrix } from './test-helpers';
 
 function rows(data: Float32Array, dim: number): Float32Array[] {
   const out: Float32Array[] = [];
@@ -127,6 +127,41 @@ describe('cpuKnn', () => {
     expect(distances[5]).toEqual([0]);
   });
 
+  it.each(['sqeuclidean', 'manhattan'] as const)(
+    '%s: stopping early on wide rows changes neither neighbors, distances nor ties',
+    async (kernel) => {
+      const n = 150;
+      for (const dim of [32, 33, 64, 100, 301]) {
+        const train = clusteredIntegers(n, dim, dim);
+        const other = train.slice(20 * dim, 60 * dim);
+        for (let c = 0; c < dim; c++) other[c] += 3;
+        for (const queries of [null, other]) {
+          for (const k of [2, 15, n]) {
+            const got = await cpuKnn(train, n, dim, k, queries, undefined, kernel);
+            const q = queries ?? train;
+            for (let i = 0; i < q.length / dim; i++) {
+              const ref = Array.from({ length: n }, (_, j) => {
+                let d = 0;
+                for (let c = 0; c < dim; c++) {
+                  const diff = Math.abs(q[i * dim + c] - train[j * dim + c]);
+                  d += kernel === 'manhattan' ? diff : diff * diff;
+                }
+                return { j, d };
+              }).sort(
+                (a, b) =>
+                  (queries ? 0 : Number(b.j === i) - Number(a.j === i)) || a.d - b.d || a.j - b.j
+              );
+              const top = ref.slice(0, k);
+              const row = [i * k, (i + 1) * k] as const;
+              expect(Array.from(got.indices.subarray(...row))).toEqual(top.map((x) => x.j));
+              expect(Array.from(got.dists.subarray(...row))).toEqual(top.map((x) => x.d));
+            }
+          }
+        }
+      }
+    }
+  );
+
   it('calls the checkpoint between blocks of rows and stops when it throws', async () => {
     const dim = 32;
     const n = 4000;
@@ -169,6 +204,8 @@ describe('computeKnn without WebGPU', () => {
     expect(resolveKnnBackend('auto', 1e15)).toBe('cpu');
     expect(resolveKnnBackend('cpu', 1e15)).toBe('cpu');
     expect(resolveKnnBackend('gpu', 1)).toBe('gpu');
+    expect(resolveKnnBackend('auto', 1e15, 1e6)).toBe('cpu');
+    expect(resolveKnnBackend('gpu', 1, 1)).toBe('gpu');
   });
 
   it("'gpu' fails with a clear error", async () => {

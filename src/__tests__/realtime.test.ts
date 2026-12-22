@@ -19,12 +19,20 @@ vi.mock('../knn', async (importOriginal) => {
 
 vi.mock('../fuzzy-set', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../fuzzy-set')>();
-  return { ...mod, computeFuzzyGraphFromKnn: vi.fn(mod.computeFuzzyGraphFromKnn) };
+  return {
+    ...mod,
+    computeFuzzyGraphFromKnn: vi.fn(mod.computeFuzzyGraphFromKnn),
+    smoothTrainingKnn: vi.fn(mod.smoothTrainingKnn),
+  };
 });
 
 import { UMAP } from '../umap';
 import { computeKnn } from '../knn';
-import { computeFuzzySimplicialSet, computeFuzzyGraphFromKnn } from '../fuzzy-set';
+import {
+  computeFuzzySimplicialSet,
+  computeFuzzyGraphFromKnn,
+  smoothTrainingKnn,
+} from '../fuzzy-set';
 import type { FuzzyGraph } from '../fuzzy-set';
 import { exactKnn } from './test-helpers';
 
@@ -32,6 +40,7 @@ const knnMock = vi.mocked(computeKnn);
 /** k of each training-set search (transform() searches pass `queries`). */
 const searches = () => knnMock.mock.calls.filter((c) => !c[0].queries).map((c) => c[0].k);
 const graphMock = vi.mocked(computeFuzzyGraphFromKnn);
+const smoothMock = vi.mocked(smoothTrainingKnn);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fx: {
@@ -62,6 +71,7 @@ function stages(umap: UMAP) {
 beforeEach(() => {
   knnMock.mockClear();
   graphMock.mockClear();
+  smoothMock.mockClear();
 });
 
 describe('step API', () => {
@@ -172,6 +182,38 @@ describe('stage cache and setParams()', () => {
     expect(knnMock).toHaveBeenCalledTimes(1);
     expect(graphMock).toHaveBeenCalledTimes(5);
     expect(stages(umap)._graphStage!.k).toBe(20);
+  });
+
+  it('setOpMixRatio reuses the bandwidths and gives the graph of a fresh model', async () => {
+    const opts = { seed: 5, nNeighbors: 10, maxNeighbors: 15, nEpochs: 5, backend: 'cpu' as const };
+    for (const metric of ['euclidean', 'cosine'] as const) {
+      smoothMock.mockClear();
+      const umap = new UMAP({ ...opts, metric });
+      await umap.fit(data);
+      let changed = {};
+      for (const [change, computed] of [
+        [{ setOpMixRatio: 0.5 }, 1],
+        [{ setOpMixRatio: 0 }, 1],
+        [{ minDist: 0.3 }, 1],
+        [{ localConnectivity: 2 }, 2],
+        [{ nNeighbors: 7 }, 3],
+        [{ setOpMixRatio: 0.25 }, 3],
+        [{ nNeighbors: 15 }, 4],
+      ] as const) {
+        changed = { ...changed, ...change };
+        umap.setParams(change);
+        await umap.step(0);
+        expect(smoothMock).toHaveBeenCalledTimes(computed);
+      }
+      const fresh = new UMAP({ ...opts, metric, ...changed });
+      await fresh.initializeFit(data);
+      expect(stages(umap)._graphStage!.graph).toEqual(stages(fresh)._graphStage!.graph);
+
+      // New data: nothing is reused.
+      smoothMock.mockClear();
+      await umap.fit(data.map((r) => r.map((v) => v * 2 + 1)));
+      expect(smoothMock).toHaveBeenCalledTimes(1);
+    }
   });
 
   it('nNeighbors above the searched count recomputes the k-NN; backend does not', async () => {
@@ -302,6 +344,87 @@ describe('stage cache and setParams()', () => {
     expect(umap.isFinished).toBe(false);
     umap.setParams({ minDist: 0.5 });
     expect(umap.isFinished).toBe(true);
+  });
+});
+
+describe('transform() alongside other calls', () => {
+  const opts = { seed: 21, nNeighbors: 10, nEpochs: 60, backend: 'cpu' as const };
+  const some = data.slice(0, 40);
+  const others = data.slice(40, 70).map((r) => r.map((v) => v + 0.1));
+
+  /** Make every clock read 20 ms later than the last, so each epoch yields. */
+  function slowClock() {
+    let t = 0;
+    return vi.spyOn(performance, 'now').mockImplementation(() => (t += 20));
+  }
+
+  it('yields between epochs without changing the result', async () => {
+    const expected = await (await new UMAP(opts).fit(data)).transform(some);
+    const umap = await new UMAP(opts).fit(data);
+    const clock = slowClock();
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      expect(arr(await umap.transform(some))).toEqual(arr(expected));
+      expect(timers.mock.calls.length).toBeGreaterThanOrEqual(opts.nEpochs / 3);
+    } finally {
+      timers.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it('concurrent seeded calls give the results of sequential ones', async () => {
+    const start = async () => {
+      const umap = new UMAP(opts);
+      await umap.initializeFit(data);
+      return umap;
+    };
+    const calls: ((umap: UMAP) => Promise<Float32Array | number>)[] = [
+      (u) => u.step(20),
+      (u) => u.getEmbedding(),
+      (u) => u.transform(some),
+      (u) => u.step(15),
+      (u) => u.transform(others),
+      (u) => u.transform(some, true),
+      (u) => u.step(100),
+      (u) => u.transform(others),
+    ];
+    const plain = (r: Float32Array | number) => (typeof r === 'number' ? r : arr(r));
+
+    const sequential = await start();
+    const expected = [];
+    for (const call of calls) expected.push(plain(await call(sequential)));
+
+    const concurrent = await start();
+    const clock = slowClock();
+    try {
+      const results = await Promise.all(calls.map((call) => call(concurrent)));
+      expect(results.map(plain)).toEqual(expected);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(arr(concurrent.embedding)).toEqual(arr(sequential.embedding));
+  });
+
+  it('called from a progress callback, runs once the fit is done', async () => {
+    const expected = await (await new UMAP(opts).fit(data)).transform(some);
+    const umap = new UMAP(opts);
+    let inner: Promise<Float32Array> | undefined;
+    await umap.fit(data, () => {
+      inner ??= umap.transform(some);
+    });
+    expect(arr(await inner!)).toEqual(arr(expected));
+  });
+
+  it('copies its input when called, and a failed call does not block the next', async () => {
+    const dim = data[0].length;
+    const flat = Float32Array.from(some.flat());
+    const expected = await (await new UMAP(opts).fit(data)).transform(some);
+    const umap = await new UMAP(opts).fit(data);
+    const failed = umap.transform([[1, 2]]);
+    const pending = umap.transform({ data: flat, dim });
+    flat.fill(0);
+    await expect(failed).rejects.toThrow(/fitted on/);
+    expect(arr(await pending)).toEqual(arr(expected));
   });
 });
 
@@ -491,5 +614,44 @@ describe('dispose()', () => {
     await expect(umap.step()).rejects.toThrow(/initializeFit\(\) or fit\(\)/);
     await umap.fit(data);
     await expect(umap.transform(data.slice(0, 2))).resolves.toHaveLength(4);
+  });
+
+  it('makes the calls before it reject and leaves nothing they computed', async () => {
+    const calls: ((umap: UMAP) => Promise<unknown>)[] = [
+      (umap) => umap.fit(data),
+      (umap) => umap.fit_transform(data),
+      (umap) => umap.initializeFit(data),
+      (umap) => umap.initializeFit(),
+      (umap) => umap.setParams({ minDist: 0.5 }).step(),
+    ];
+    for (const call of calls) {
+      for (const wait of [0, 1, 4]) {
+        const umap = new UMAP({ seed: 1, nNeighbors: 10, nEpochs: 50, backend: 'cpu' });
+        await umap.fit(data);
+        const { embedding } = umap;
+        const running = expect(call(umap)).rejects.toThrow(/dispose|initializeFit/);
+        for (let i = 0; i < wait; i++) await Promise.resolve();
+        umap.dispose();
+        const next = umap.initializeFit(data);
+        await running;
+        expect(umap.embedding).toBe(embedding);
+        // A call made after dispose() is not affected.
+        expect(await next).toBe(50);
+        expect(await umap.step(5)).toBe(5);
+      }
+    }
+  });
+
+  it('stops a fit in progress', async () => {
+    const umap = new UMAP({ seed: 1, nNeighbors: 10, nEpochs: 50, backend: 'cpu' });
+    const epochs: number[] = [];
+    const running = umap.fit(data, (epoch) => {
+      epochs.push(epoch);
+      if (epoch === 4) umap.dispose();
+    });
+    await expect(running).rejects.toThrow(/dispose/);
+    expect(epochs).toEqual([0, 1, 2, 3, 4]);
+    expect(stages(umap)._knnStage).toBeNull();
+    expect(umap.embedding).toBeNull();
   });
 });

@@ -17,6 +17,7 @@ import {
 import { gpuDescent, gpuDescentLists, type ResidentPlan } from './gpu/nn-descent.js';
 import { ResidentKnn } from './gpu/resident-knn.js';
 import { gpuKnn, packRows } from './gpu/knn.js';
+import { gpuBlockKnn, useBlocks } from './gpu/knn-blocks.js';
 import { fallBackToCpu, getGPUDevice, isWebGPUAvailable } from './gpu/device.js';
 import {
   angularRows,
@@ -266,7 +267,7 @@ export async function computeKnn(search: KnnSearch): Promise<KnnLists> {
               plan,
               signal
             )
-          : await gpuSearch(device, search, metric);
+          : await gpuSearch(device, search, metric, checkpoint);
       signal?.throwIfAborted();
       return {
         indices: new Int32Array(r.indices.buffer, r.indices.byteOffset, r.indices.length),
@@ -366,8 +367,18 @@ async function searchDevice(search: KnnSearch, metric: UMAPMetric) {
   return device;
 }
 
-async function gpuSearch(device: GPUDevice, search: KnnSearch, metric: UMAPMetric) {
+async function gpuSearch(
+  device: GPUDevice,
+  search: KnnSearch,
+  metric: UMAPMetric,
+  checkpoint: () => Promise<void>
+) {
   const { n, dim, k, queries } = search;
+  if (!queries && useBlocks(device, n, dim, k)) {
+    const { train, dim: width } = searchRows(search, metric, 1);
+    const kernel = kernelOf(metric);
+    return gpuBlockKnn(device, train, n, width, k, kernel, checkpoint, search.signal);
+  }
   const nQueries = queries ? queries.length / dim : n;
   const rows = searchRows(search, metric, 16);
   return gpuKnn(

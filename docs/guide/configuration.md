@@ -220,9 +220,11 @@ For `w = max(36, k)` and fixed feature count, working memory grows linearly with
 
 ### Exact search
 
-Every pair is compared. WebGPU accumulates distances in float32 and the CPU in float64, so nearly equidistant neighbors may swap order. The GPU streams the training data and neighbor lists in batches. Each input buffer normally holds at most 64 MiB and each output or readback buffer at most 16 MiB. A single wider row must fit the device's storage limit. These caps apply to individual GPU buffers and exclude host memory.
+The result is that of comparing every pair. WebGPU accumulates distances in float32 and the CPU in float64, so nearly equidistant neighbors may swap order. The GPU streams the training data and neighbor lists in batches. Each input buffer normally holds at most 64 MiB and each output or readback buffer at most 16 MiB. A single wider row must fit the device's storage limit. These caps apply to individual GPU buffers and exclude host memory.
 
 The cost is `O(n² · dim)`.
+
+For training data with at most 8 dimensions and at least 4,096 points, WebGPU skips most of that work under every metric. It sorts the points into blocks of 64 neighbors in space, and a point skips each block whose bounding box is farther than its current worst neighbor. The lists are the same as without skipping, bit for bit. This search holds the whole data and result in GPU buffers instead of streaming them, so it is used only when they fit the device's limits. It gains the most when points are clustered or lie near a surface, and little when many points are exact copies.
 
 ### Running large fits
 

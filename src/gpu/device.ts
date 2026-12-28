@@ -8,6 +8,7 @@ import sgdShaderCode from './shaders/sgd.wgsl?raw';
 import applyForcesShaderCode from './shaders/apply-forces.wgsl?raw';
 import descentShaderCode from './shaders/nn-descent.wgsl?raw';
 import knnShaderCode from './shaders/knn.wgsl?raw';
+import blockKnnShaderCode from './shaders/knn-blocks.wgsl?raw';
 import graphShaderCode from './shaders/fuzzy-graph.wgsl?raw';
 import type { UMAPBackend } from '../layout-run.js';
 import type { KnnKernel } from '../metric.js';
@@ -141,24 +142,44 @@ export function getKnnPipeline(
   variant: 'exact' | 'descent' | 'split' = 'exact',
   wide = false
 ): Promise<GPUComputePipeline> {
+  const constants: Record<string, number> = {};
+  if (kernel === 'manhattan') constants.MANHATTAN = 1;
+  if (variant === 'split') constants.SPLIT = 1;
+  if (wide) constants.WIDE = 1;
+  return cachedKnnPipeline(
+    device,
+    variant + '-' + kernel + (wide ? '-wide' : ''),
+    variant === 'exact' ? knnShaderCode : descentShaderCode,
+    constants
+  );
+}
+
+/** The search of `gpuBlockKnn` for rows of `width` vec4s. @internal */
+export function getBlockKnnPipeline(
+  device: GPUDevice,
+  kernel: KnnKernel,
+  width: number
+): Promise<GPUComputePipeline> {
+  const constants: Record<string, number> = { WIDTH: width };
+  if (kernel === 'manhattan') constants.MANHATTAN = 1;
+  return cachedKnnPipeline(device, `blocks-${kernel}-${width}`, blockKnnShaderCode, constants);
+}
+
+function cachedKnnPipeline(
+  device: GPUDevice,
+  key: string,
+  code: string,
+  constants: Record<string, number>
+): Promise<GPUComputePipeline> {
   let pipelines = knnPipelineCache.get(device);
   if (!pipelines) {
     pipelines = new Map();
     knnPipelineCache.set(device, pipelines);
   }
   const cache = pipelines;
-  const key = variant + '-' + kernel + (wide ? '-wide' : '');
   let entry = cache.get(key);
   if (!entry) {
-    const constants: Record<string, number> = {};
-    if (kernel === 'manhattan') constants.MANHATTAN = 1;
-    if (variant === 'split') constants.SPLIT = 1;
-    if (wide) constants.WIDE = 1;
-    entry = createPipeline(
-      device,
-      variant === 'exact' ? knnShaderCode : descentShaderCode,
-      constants
-    );
+    entry = createPipeline(device, code, constants);
     cache.set(key, entry);
     entry.catch(() => {
       if (cache.get(key) === entry) cache.delete(key);

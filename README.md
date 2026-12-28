@@ -4,6 +4,8 @@ UMAP dimensionality reduction with exact and approximate nearest-neighbor search
 
 UMAP in the browser. The layout runs on WebGPU, and you can step it frame by frame for real-time use. [Live demo](https://radames.github.io/umap-gpu/demo/).
 
+https://github.com/user-attachments/assets/b85dce83-07f1-454f-81d2-91d1f3ebd312
+
 ## Why GPU?
 
 WebGPU can compare many vectors at once and update millions of graph edges in parallel. The library uses exact neighbor search for smaller datasets and approximate NN-descent for large training sets. Both run on WebGPU or the CPU, with no runtime dependencies. `transform()` always searches exactly.

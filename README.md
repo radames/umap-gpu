@@ -4,7 +4,7 @@ UMAP dimensionality reduction with exact and approximate nearest-neighbor search
 
 UMAP in the browser. The layout runs on WebGPU, and you can step it frame by frame for real-time use. [Live demo](https://radames.github.io/umap-gpu/demo/).
 
-https://github.com/user-attachments/assets/b85dce83-07f1-454f-81d2-91d1f3ebd312
+[![100,000 points separating into clusters as UMAP runs](https://raw.githubusercontent.com/radames/umap-gpu/main/docs/demo.gif)](https://radames.github.io/umap-gpu/demo/)
 
 ## Why GPU?
 
